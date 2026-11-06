@@ -45,7 +45,7 @@ openh264 = ["ironrdp/client-openh264"]
 # `default-features = false` so the viewer's TLS-backend features drive the daemon's
 # backend (otherwise its default `rustls`/aws-lc-rs would always be pulled in).
 ironrdp-daemon = { path = "../ironrdp-daemon", version = "0.1", default-features = false } # public
-ironrdp-rpc = { path = "../ironrdp-rpc", version = "0.1" }
+ironrdp-rpc = { path = "../ironrdp-rpc", version = "0.2" }
 # `client-all` minus `client-sound` and `client-udp`, which this crate's `sound` and `udp` features gate.
 ironrdp = { path = "../ironrdp", version = "0.17", features = [
     "connector",
@@ -53,6 +53,7 @@ ironrdp = { path = "../ironrdp", version = "0.17", features = [
     "input",
     "pdu",
     "rdpei",
+    "session",
     "client",
     "client-clipboard",
     "client-rdpdr",
@@ -64,14 +65,22 @@ ironrdp = { path = "../ironrdp", version = "0.17", features = [
     "client-webauthn",
     "client-vmconnect",
     "client-location",
+    "client-telemetry",
+    "client-text-input",
+    "client-multipoint",
+    "client-core-input",
+    "client-w365",
     "client-camera",
     "client-video",
     "client-usb",
+    "client-pnp",
+    "client-cloud",
+    "client-entra-auth",
 ] } # public
-ironrdp-cfg = { path = "../ironrdp-cfg", version = "0.2" }
+ironrdp-cfg = { path = "../ironrdp-cfg", version = "0.3" }
 ironrdp-propertyset = { path = "../ironrdp-propertyset", version = "0.1" }
 ironrdp-rdpfile = { path = "../ironrdp-rdpfile", version = "0.1" }
-ironrdp-rail = { path = "../ironrdp-rail", version = "0.2" }
+ironrdp-rail = { path = "../ironrdp-rail", version = "0.3" }
 
 # Windowing and rendering
 winit = { version = "0.30", features = ["rwh_06"] }
@@ -99,8 +108,8 @@ raw-window-handle = "0.6"
 url = "2"
 
 [target.'cfg(windows)'.dependencies]
-ironrdp-cliprdr-native = { path = "../ironrdp-cliprdr-native", version = "0.8" }
-ironrdp-rdpdr-native = { path = "../ironrdp-rdpdr-native", version = "0.8" }
+ironrdp-cliprdr-native = { path = "../ironrdp-cliprdr-native", version = "0.9" }
+ironrdp-rdpdr-native = { path = "../ironrdp-rdpdr-native", version = "0.9" }
 windows = { version = "0.62", features = ["Win32_System_Ole", "Win32_UI_WindowsAndMessaging"] }
 
 [lints]
