@@ -1,6 +1,6 @@
 use ironrdp_connector::credssp::CredsspSequence;
 use ironrdp_connector::sspi::credssp::TsRequest;
-use ironrdp_connector::{ClientConnector, ConnectorErrorKind, Credentials};
+use ironrdp_connector::{ClientConnector, ClientConnectorState, ConnectorErrorKind, Credentials};
 use ironrdp_pdu::nego::SecurityProtocol;
 use rstest::rstest;
 
@@ -94,4 +94,23 @@ fn connector_refuses_insecure_credssp_unless_opted_in() {
     let connector = ClientConnector::new(super::test_config(), "127.0.0.1:3389".parse().unwrap());
     assert!(!connector.allows_insecure_credssp());
     assert!(connector.with_insecure_credssp(true).allows_insecure_credssp());
+}
+
+// oracle: intent (the connector-level opt-in governs the CredSSP exchange the connector starts)
+#[rstest]
+#[case::default(false)]
+#[case::opted_in(true)]
+fn connector_opt_in_reaches_its_credssp_sequence(#[case] opted_in: bool) {
+    let mut connector =
+        ClientConnector::new(super::test_config(), "127.0.0.1:3389".parse().unwrap()).with_insecure_credssp(opted_in);
+    connector.state = ClientConnectorState::Credssp {
+        selected_protocol: SecurityProtocol::HYBRID,
+    };
+    let (mut sequence, _) =
+        CredsspSequence::init_for_connector(&connector, "server.example.com".to_owned().into(), vec![0x42; 32], None)
+            .expect("CredSSP sequence");
+
+    let accepted = sequence.decode_server_message(&server_message(4)).is_ok();
+
+    assert_eq!(accepted, opted_in);
 }
