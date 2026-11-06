@@ -164,6 +164,9 @@ impl Response {
 /// streamed RPC PDUs stay aligned across requests.
 pub struct Channel {
     stream: BufReader<TlsStream<TcpStream>>,
+    /// The socket under `stream`, taken before the TLS upgrade so every TLS backend exposes it the same way.
+    #[cfg(target_os = "linux")]
+    fd: std::os::fd::RawFd,
     host: String,
     uri: String,
     /// The gateway's certificate, captured at connect.
@@ -191,6 +194,8 @@ impl Channel {
         // per round-trip (see `set_low_latency_acks`). Persistent on Windows;
         // re-armed per read on Linux via `Channel::rearm_quickack`.
         set_low_latency_acks(&tcp);
+        #[cfg(target_os = "linux")]
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&tcp);
 
         // Accept any gateway certificate at the TLS layer and fingerprint it; the
         // caller's `verify` callback decides trust (TOFU) before any credential is
@@ -200,6 +205,8 @@ impl Channel {
 
         Ok(Channel {
             stream: BufReader::new(tls),
+            #[cfg(target_os = "linux")]
+            fd,
             host: host.to_owned(),
             uri,
             cert,
@@ -373,12 +380,10 @@ impl Channel {
     /// Best-effort: any error is ignored (non-Linux is a no-op).
     #[cfg(target_os = "linux")]
     pub fn rearm_quickack(&self) {
-        use std::os::fd::AsRawFd as _;
-
         if !ack_tuning_enabled() {
             return;
         }
-        let fd = self.stream.get_ref().get_ref().0.as_raw_fd();
+        let fd = self.fd;
         let enable: libc::c_int = 1;
         // SAFETY: `fd` is the live socket owned by `self.stream`; the option value is
         // a `c_int` of the matching length, as TCP_QUICKACK expects. The return is
