@@ -85,7 +85,7 @@ The gateway transport is WebSocket by default, and `--gw-rpc` selects RPC over H
 `--gw-rpc-engine` picks its implementation: `tsgu-rpc` (the default) mirrors FreeRDP's requests, and `mstsgu` also recycles channels before their lifetime ends and answers reauthentication requests.
 
 To build without a C toolchain (no CMake, NASM, or C compiler), use `--no-default-features --features rustls-rustcrypto,sound`.
-That build leaves out Opus, Kerberos for gateway authentication, and the subsystems the `c-toolchain` feature groups: RDP-UDP and the Nano side channel, AVD DirectStream, Teams call audio, and gateway smart-card sign-in.
+That build leaves out Opus and the subsystems the `c-toolchain` feature groups: RDP-UDP and the Nano side channel, AVD DirectStream, Teams call audio, and gateway smart-card sign-in.
 
 A server that offers CredSSP version 2, 3 or 4, which CVE-2018-0886 affects, is refused; `--allow-insecure-credssp` accepts it, for a server that cannot be updated.
 

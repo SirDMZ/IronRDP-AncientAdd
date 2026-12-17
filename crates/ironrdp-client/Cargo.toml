@@ -70,7 +70,7 @@ rdpdr = ["dep:ironrdp-rdpdr", "dep:ironrdp-rdpsnd"]
 # Smart-card redirection over RDPDR.
 smartcard = ["rdpdr"]
 # Smart-card sign-in at an HTTP RD Gateway. It needs sspi's smart-card support (winscard, which
-# builds zlib from C) and its Kerberos network client, so it is separate from `smartcard`.
+# builds zlib from C), so it is separate from `smartcard`.
 gateway-smartcard = ["gateway", "ironrdp-mstsgu/smartcard"]
 gateway = ["dep:ironrdp-mstsgu"]
 # RPC-over-HTTP RD Gateway transport, layered on the `gateway` transport wiring

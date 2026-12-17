@@ -47,10 +47,10 @@ The additions are a portrait of the server they were built for:
   backend and **cpal audio** (PCM, plus AAC through Media Foundation on Windows), so the
   whole client builds and plays sound with no CMake, NASM, or C compiler:
   `cargo build -p ironrdp-viewer --no-default-features --features rustls-rustcrypto,sound`.
-  Opus (`sound-opus`), Kerberos for gateway authentication, and the subsystems grouped
-  under `c-toolchain` (RDP-UDP, AVD DirectStream, Teams call audio, gateway smart-card
-  sign-in) need a C toolchain and stay out of that build; smart-card CredSSP logon is
-  opt-in (`scard`) for the same reason.
+  Opus (`sound-opus`) and the subsystems grouped under `c-toolchain` (RDP-UDP, AVD
+  DirectStream, Teams call audio, gateway smart-card sign-in) need a C toolchain and stay
+  out of that build; smart-card CredSSP logon is opt-in (`scard`) for the same reason.
+  Gateway authentication keeps Kerberos, which runs on the RustCrypto provider.
 - Applications that embed the crates get two more controls → CredSSP versions below 5,
   whose key binding CVE-2018-0886 exploited, are refused unless
   `ClientConnector::with_insecure_credssp(true)` (viewer: `--allow-insecure-credssp`) opts

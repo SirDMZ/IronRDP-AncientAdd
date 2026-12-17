@@ -84,17 +84,15 @@ required-features = ["native-tls", "test-support"]
 
 [features]
 default = []
-rustls = ["ironrdp-tls/rustls", "tokio-tungstenite/rustls-tls-native-roots", "kerberos"]
-# Pure-Rust rustls (RustCrypto provider), with no CMake/NASM crypto build.
-# It leaves out `kerberos`, so gateway authentication uses NTLM.
+# sspi's network client, which reaches a Kerberos KDC, takes rustls' process-level default provider.
+# With `rustls` and `native-tls`, sspi installs its aws-lc-rs provider when no default is set.
+rustls = ["ironrdp-tls/rustls", "tokio-tungstenite/rustls-tls-native-roots", "sspi/aws-lc-rs"]
+# Pure-Rust rustls (RustCrypto provider), with no CMake/NASM crypto build. `ironrdp-tls` installs
+# RustCrypto as the process-level default, which sspi's network client then uses.
 rustls-rustcrypto = ["ironrdp-tls/rustls-rustcrypto", "tokio-tungstenite/rustls-tls-native-roots"]
-native-tls = ["ironrdp-tls/native-tls", "tokio-tungstenite/native-tls", "kerberos"]
-# Lets Negotiate authentication reach a Kerberos KDC over HTTP.
-# sspi's network client needs its aws-lc-rs provider, which needs CMake and NASM to build.
-kerberos = ["sspi/network_client", "sspi/aws-lc-rs", "dep:portpicker"]
+native-tls = ["ironrdp-tls/native-tls", "tokio-tungstenite/native-tls", "sspi/aws-lc-rs"]
 test-support = ["tokio/io-util"]
 smartcard = [
-    "kerberos",
     "sspi/scard",
     "sspi/dns_resolver",
     "dep:hickory-resolver",
@@ -114,7 +112,7 @@ ironrdp-core = { path = "../ironrdp-core", version = "0.3", features = ["std"] }
 ironrdp-error = { path = "../ironrdp-error", version = "0.2" } # public
 ironrdp-tls = { path = "../ironrdp-tls", version = "0.3.1" } # public
 log = "0.4"
-sspi = { version = "0.24", default-features = false }
+sspi = { version = "0.24", default-features = false, features = ["network_client"] }
 tokio-tungstenite = { version = "0.29" }
 tokio-util = { version = "0.7" }
 tokio = { version = "1.52", features = ["macros", "rt", "io-util"] }
@@ -125,7 +123,7 @@ picky-asn1-der = { version = "0.5.7", optional = true }
 picky-asn1-x509 = { version = "0.16", optional = true }
 # Not used directly: floors that `sspi` 0.24.0 requires too low.
 # `network_client` needs `portpicker` 0.1.1, since 0.1.0 pulls `rand` 0.6, which does not build at its minimal versions.
-portpicker = { version = "0.1.1", optional = true }
+portpicker = "0.1.1"
 # `dns_resolver` needs `hickory-resolver` 0.25.2 (`ResolverBuilder::with_options`).
 hickory-resolver = { version = "0.25.2", optional = true }
 # `Duration::nanoseconds_i128` is private before `time` 0.3.46.
