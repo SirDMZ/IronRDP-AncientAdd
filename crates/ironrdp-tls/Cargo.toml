@@ -70,7 +70,7 @@ tokio-native-tls = { version = "0.3", optional = true } # public
 tokio-rustls = { version = "0.26", default-features = false, optional = true } # public
 # Default features keep `std`, `tls12` (RDP/CredSSP servers frequently negotiate
 # TLS 1.2), and `zeroize`.
-rustls-rustcrypto = { version = "0.0.2-alpha", optional = true }
+rustls-rustcrypto = { version = "0.1.0-pre.0", optional = true }
 
 [dev-dependencies]
 tokio = { version = "1.52", features = ["macros", "net", "rt"] }
