@@ -95,6 +95,11 @@ impl fmt::Debug for SvcMessage {
 }
 
 impl SvcMessage {
+    /// Returns the encoded PDU size without SVC channel framing headers.
+    pub fn unframed_pdu_size(&self) -> usize {
+        self.pdu.size()
+    }
+
     /// Adds additional SVC header flags to the message.
     #[must_use]
     pub fn with_flags(mut self, flags: ChannelFlags) -> Self {
@@ -134,6 +139,9 @@ pub enum CompressionCondition {
     Always,
 }
 
+/// Callback that decompresses one static-channel chunk.
+type ChunkDecompressor<'a> = dyn FnMut(&[u8], ChannelControlFlags) -> Result<Vec<u8>, &'static str> + 'a;
+
 /// A static virtual channel.
 #[derive(Debug)]
 pub struct StaticVirtualChannel {
@@ -143,16 +151,21 @@ pub struct StaticVirtualChannel {
 
 impl StaticVirtualChannel {
     pub fn new<T: SvcProcessor + 'static>(channel_processor: T) -> Self {
-        let mut chunk_processor = ChunkProcessor::new();
-        chunk_processor.max_message_size = channel_processor.max_message_size();
-        Self {
+        let mut channel = Self {
             channel_processor: Box::new(channel_processor),
-            chunk_processor,
-        }
+            chunk_processor: ChunkProcessor::new(),
+        };
+        channel.apply_set_max_message_size(None);
+        channel
     }
 
     pub fn channel_name(&self) -> ChannelName {
         self.channel_processor.channel_name()
+    }
+
+    /// Bounds this channel's messages by `max_message_size` unless its processor sets a limit of its own.
+    fn apply_set_max_message_size(&mut self, max_message_size: Option<usize>) {
+        self.chunk_processor.max_message_size = self.channel_processor.max_message_size().or(max_message_size);
     }
 
     pub fn compression_condition(&self) -> CompressionCondition {
@@ -171,10 +184,31 @@ impl StaticVirtualChannel {
     /// Processes a payload received on the virtual channel. Returns a vector of PDUs to be sent back
     /// to the server. If no PDUs are to be sent, an empty vector is returned.
     pub fn process(&mut self, payload: &[u8]) -> PduResult<Vec<SvcMessage>> {
+        self.process_inner(payload, None)
+    }
+
+    /// Processes a payload, decompressing each compressed or history-resetting chunk with
+    /// `decompress` before reassembly.
+    ///
+    /// `decompress` receives the chunk's bytes and its Channel PDU Header flags, and
+    /// returns the uncompressed chunk. It is called for chunks carrying
+    /// CHANNEL_PACKET_COMPRESSED or CHANNEL_PACKET_FLUSHED.
+    pub fn process_with_decompression<F>(&mut self, payload: &[u8], mut decompress: F) -> PduResult<Vec<SvcMessage>>
+    where
+        F: FnMut(&[u8], ChannelControlFlags) -> Result<Vec<u8>, &'static str>,
+    {
+        self.process_inner(payload, Some(&mut decompress))
+    }
+
+    fn process_inner(
+        &mut self,
+        payload: &[u8],
+        decompress: Option<&mut ChunkDecompressor<'_>>,
+    ) -> PduResult<Vec<SvcMessage>> {
         let context = self.channel_processor.message_context();
         if let Some((context, payload)) = self
             .chunk_processor
-            .dechunkify(context, payload)
+            .dechunkify(context, payload, decompress)
             .map_err(|e| decode_err!(e))?
         {
             return self.channel_processor.process_with_context(context, &payload);
@@ -312,7 +346,7 @@ pub trait SvcProcessor: AsAny + fmt::Debug + Send {
     ///
     /// The limit excludes the channel PDU header and applies to both the advertised
     /// plaintext length and accumulated wire bytes, including compressed messages.
-    /// It is captured when the static channel is constructed.
+    /// It is captured when the static channel is constructed, and again when a static channel set's limit is applied.
     /// The default preserves channels without a configured limit.
     fn max_message_size(&self) -> Option<usize> {
         None
@@ -417,10 +451,28 @@ impl ChunkProcessor {
     /// Returns `None` until complete, or when discarding an invalidated context.
     ///
     /// [3.1.5.2.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/a542bf19-1c86-4c80-ab3e-61449653abf6
-    fn dechunkify(&mut self, context: Option<u64>, payload: &[u8]) -> DecodeResult<Option<(u64, Vec<u8>)>> {
+    fn dechunkify(
+        &mut self,
+        context: Option<u64>,
+        payload: &[u8],
+        mut decompress: Option<&mut ChunkDecompressor<'_>>,
+    ) -> DecodeResult<Option<(u64, Vec<u8>)>> {
         let mut cursor = ReadCursor::new(payload);
         let header: ironrdp_pdu::rdp::vc::ChannelPduHeader = decode_cursor(&mut cursor)?;
         let chunk = cursor.remaining();
+        let compressed = header.flags.contains(ChannelControlFlags::PACKET_COMPRESSED);
+        let flush = header.flags.contains(ChannelControlFlags::PACKET_FLUSHED);
+        let decompress_applied = (compressed || flush) && decompress.is_some();
+        let chunk = if decompress_applied {
+            let decompress = decompress.as_mut().expect("decompressor presence checked");
+            Cow::Owned(decompress(chunk, header.flags).map_err(|description| {
+                self.clear_sequence();
+                ironrdp_core::other_err!(description)
+            })?)
+        } else {
+            Cow::Borrowed(chunk)
+        };
+        let chunk = chunk.as_ref();
         let expected_length = usize::try_from(header.length)
             .map_err(|_| ironrdp_core::invalid_field_err!("length", "channel data length is too large", in: cursor))?;
         let first = header.flags.contains(ChannelControlFlags::FLAG_FIRST);
@@ -439,7 +491,7 @@ impl ChunkProcessor {
         }
 
         if !first && !last && self.expected_length.is_none() {
-            if !header.flags.contains(ChannelControlFlags::PACKET_COMPRESSED) && chunk.len() != expected_length {
+            if (!compressed || decompress_applied) && chunk.len() != expected_length {
                 return Err(ironrdp_core::invalid_field_err!(
                     "length",
                     "unfragmented channel data does not match its declared length",
@@ -516,7 +568,7 @@ impl ChunkProcessor {
             ));
         };
 
-        if !header.flags.contains(ChannelControlFlags::PACKET_COMPRESSED) && self.received_length != sequence_length {
+        if (!compressed || decompress_applied) && self.received_length != sequence_length {
             self.clear_sequence();
             return Err(ironrdp_core::invalid_field_err!(
                 "length",
@@ -666,6 +718,8 @@ pub struct StaticChannelSet {
     to_channel_key: BTreeMap<StaticChannelId, StaticChannelKey>,
     next_dynamic_key: u64,
     maximum_chunk_size: usize,
+    /// The message limit of a channel whose processor sets none.
+    max_message_size: Option<usize>,
 }
 
 impl StaticChannelSet {
@@ -677,7 +731,24 @@ impl StaticChannelSet {
             to_channel_key: BTreeMap::new(),
             next_dynamic_key: 0,
             maximum_chunk_size: CHANNEL_CHUNK_LENGTH,
+            max_message_size: None,
         }
+    }
+
+    /// Bounds the messages of each static channel whose processor sets no limit of its own, in the channels already in
+    /// this set and those inserted later.
+    /// A message over the limit, declared or received, makes [`StaticVirtualChannel::process`] fail.
+    pub fn set_max_message_size(&mut self, max_message_size: usize) {
+        self.max_message_size = Some(max_message_size);
+        for channel in self.channels.values_mut() {
+            channel.apply_set_max_message_size(self.max_message_size);
+        }
+    }
+
+    fn new_channel<T: SvcProcessor + 'static>(&self, val: T) -> StaticVirtualChannel {
+        let mut channel = StaticVirtualChannel::new(val);
+        channel.apply_set_max_message_size(self.max_message_size);
+        channel
     }
 
     /// Inserts a [`StaticVirtualChannel`] into this [`StaticChannelSet`].
@@ -690,7 +761,7 @@ impl StaticChannelSet {
             return None;
         }
 
-        self.channels.insert(key, StaticVirtualChannel::new(val))
+        self.channels.insert(key, self.new_channel(val))
     }
 
     /// Inserts a runtime-defined static virtual channel.
@@ -705,7 +776,7 @@ impl StaticChannelSet {
         let next_dynamic_key = self.next_dynamic_key.checked_add(1)?;
         let key = StaticChannelKey::Dynamic(self.next_dynamic_key);
         self.next_dynamic_key = next_dynamic_key;
-        let replaced = self.channels.insert(key, StaticVirtualChannel::new(val));
+        let replaced = self.channels.insert(key, self.new_channel(val));
         debug_assert!(replaced.is_none());
         Some(key)
     }

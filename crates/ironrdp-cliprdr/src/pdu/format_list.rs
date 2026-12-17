@@ -303,15 +303,11 @@ impl FormatList<'_> {
             })
         } else {
             let mut buffer = vec![0u8; Self::SHORT_FORMAT_SIZE * formats.len()];
-            for (idx, format) in formats.iter().enumerate() {
-                let mut cursor = WriteCursor::new(&mut buffer[idx * Self::SHORT_FORMAT_SIZE..]);
+            for (entry, format) in buffer.chunks_exact_mut(Self::SHORT_FORMAT_SIZE).zip(formats) {
+                let mut cursor = WriteCursor::new(entry);
                 cursor.write_u32(format.id.value());
-                write_string_to_cursor(
-                    &mut cursor,
-                    format.name.as_ref().map(|name| name.value()).unwrap_or_default(),
-                    charset,
-                    true,
-                )?;
+                let name = format.name.as_ref().map(|name| name.value()).unwrap_or_default();
+                write_string_to_cursor(&mut cursor, truncate_short_format_name(name, charset), charset, true)?;
             }
 
             Ok(Self {
@@ -330,6 +326,27 @@ impl FormatList<'_> {
     }
 
     pub fn get_formats(&self, use_long_format: bool) -> PduResult<Vec<ClipboardFormat>> {
+        self.decode_formats(use_long_format, usize::MAX, usize::MAX)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.encoded_formats.is_empty()
+    }
+
+    /// Takes a prefix of a remote offer, stopping before the first entry that exceeds either receive limit.
+    pub(crate) fn received_formats(&self, use_long_format: bool) -> PduResult<Vec<ClipboardFormat>> {
+        const MAX_FORMAT_COUNT: usize = 1024;
+        // UTF-16 code units or ANSI bytes, excluding the terminator.
+        const MAX_NAME_UNITS: usize = 1024;
+        self.decode_formats(use_long_format, MAX_FORMAT_COUNT, MAX_NAME_UNITS)
+    }
+
+    fn decode_formats(
+        &self,
+        use_long_format: bool,
+        max_formats: usize,
+        max_name_units: usize,
+    ) -> PduResult<Vec<ClipboardFormat>> {
         let mut src = ReadCursor::new(self.encoded_formats.as_ref());
         let charset = if self.use_ascii {
             CharacterSet::Ansi
@@ -343,8 +360,20 @@ impl FormatList<'_> {
 
             let mut formats = Vec::with_capacity(16);
 
-            while src.len() >= MINIMAL_FORMAT_SIZE {
+            let unit_size = if self.use_ascii { 1 } else { 2 };
+            while formats.len() < max_formats && MINIMAL_FORMAT_SIZE <= src.len() {
                 let id = src.read_u32();
+                // A name can run to the end of the PDU without a terminator.
+                // If more units remain, look for the terminator only within the accepted prefix.
+                if max_name_units < src.len() / unit_size
+                    && !src
+                        .remaining()
+                        .chunks_exact(unit_size)
+                        .take(max_name_units + 1)
+                        .any(|unit| unit.iter().all(|&byte| byte == 0))
+                {
+                    break;
+                }
                 let name = read_string_from_cursor(&mut src, charset, true).map_err(|e| decode_err!(e))?;
 
                 let format = ClipboardFormat::new(ClipboardFormatId::new(id)).with_name(ClipboardFormatName::new(name));
@@ -354,7 +383,7 @@ impl FormatList<'_> {
 
             Ok(formats)
         } else {
-            let items_count = src.len() / Self::SHORT_FORMAT_SIZE;
+            let items_count = max_formats.min(src.len() / Self::SHORT_FORMAT_SIZE);
 
             let mut formats = Vec::with_capacity(items_count);
 
@@ -373,6 +402,29 @@ impl FormatList<'_> {
             Ok(formats)
         }
     }
+}
+
+/// The longest prefix of `name` that fits a short format name's 32 bytes with its null
+/// terminator, cut between characters: a name that does not fit MUST be truncated
+/// ([MS-RDPECLIP] 2.2.3.1.1.1).
+fn truncate_short_format_name(name: &str, charset: CharacterSet) -> &str {
+    const NAME_SIZE: usize = 32;
+    // Encoded sizes in bytes, starting with the terminator's.
+    let mut size = match charset {
+        CharacterSet::Ansi => 1,
+        CharacterSet::Unicode => 2,
+    };
+    for (index, c) in name.char_indices() {
+        size += match charset {
+            CharacterSet::Ansi => c.len_utf8(),
+            CharacterSet::Unicode => 2 * c.len_utf16(),
+        };
+        if size > NAME_SIZE {
+            // `char_indices` yields character boundaries, where `get` always succeeds.
+            return name.get(..index).unwrap_or_default();
+        }
+    }
+    name
 }
 
 impl<'de> Decode<'de> for FormatList<'de> {

@@ -1,4 +1,4 @@
-use ironrdp_connector::credssp::CredsspSequence;
+use ironrdp_connector::credssp::{CredsspAuth, CredsspSequence};
 use ironrdp_connector::sspi::credssp::TsRequest;
 use ironrdp_connector::{ClientConnector, ClientConnectorState, ConnectorErrorKind, Credentials};
 use ironrdp_pdu::nego::SecurityProtocol;
@@ -14,7 +14,7 @@ fn sequence() -> CredsspSequence {
         SecurityProtocol::HYBRID,
         "server.example.com".to_owned().into(),
         vec![0x42; 32],
-        None,
+        CredsspAuth::Ntlm,
     )
     .expect("CredSSP sequence");
     sequence
@@ -106,9 +106,13 @@ fn connector_opt_in_reaches_its_credssp_sequence(#[case] opted_in: bool) {
     connector.state = ClientConnectorState::Credssp {
         selected_protocol: SecurityProtocol::HYBRID,
     };
-    let (mut sequence, _) =
-        CredsspSequence::init_for_connector(&connector, "server.example.com".to_owned().into(), vec![0x42; 32], None)
-            .expect("CredSSP sequence");
+    let (mut sequence, _) = CredsspSequence::init_for_connector(
+        &connector,
+        "server.example.com".to_owned().into(),
+        vec![0x42; 32],
+        CredsspAuth::Ntlm,
+    )
+    .expect("CredSSP sequence");
 
     let accepted = sequence.decode_server_message(&server_message(4)).is_ok();
 

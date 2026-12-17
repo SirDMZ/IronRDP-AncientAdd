@@ -6,18 +6,17 @@ use ironrdp_graphics::diff::{Rect, find_different_rects_sub};
 use ironrdp_pdu::codecs::rfx::Quant;
 use ironrdp_pdu::encode_vec;
 use ironrdp_pdu::fast_path::UpdateCode;
-use ironrdp_pdu::geometry::ExclusiveRectangle;
+use ironrdp_pdu::geometry::{ExclusiveRectangle, InclusiveRectangle};
 use ironrdp_pdu::pointer::{
     CachedPointerAttribute, ColorPointerAttribute, LargePointerAttribute, Point16, PointerAttribute,
     PointerPositionAttribute,
 };
 use ironrdp_pdu::rdp::capability_sets::{CmdFlags, EntropyBits, LargePointerSupportFlags};
 use ironrdp_pdu::surface_commands::{ExtendedBitmapDataPdu, SurfaceBitsPdu, SurfaceCommand};
+use ironrdp_server_session::UpdateFragmenter;
 use tracing::{debug, warn};
 
 use self::bitmap::BitmapEncoder;
-#[cfg_attr(feature = "__test", visibility::make(pub))]
-pub(crate) use self::fast_path::MAX_FASTPATH_UPDATE_SIZE;
 use self::rfx::RfxEncoder;
 use super::BitmapUpdate;
 use crate::error::{ServerError, ServerErrorExt as _, ServerResult, ServerResultExt as _};
@@ -25,30 +24,12 @@ use crate::macros::time_warn;
 use crate::{ColorPointer, DisplayUpdate, Framebuffer, LargePointer, RGBAPointer};
 
 mod bitmap;
-mod fast_path;
 mod pointer_mask;
 #[cfg(feature = "qoiz")]
 pub(crate) mod qoiz;
 pub(crate) mod rfx;
 
-pub(crate) use fast_path::*;
 use ironrdp_graphics::rdp6::BitmapEncodeError;
-
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-#[repr(u8)]
-enum CodecId {
-    None = 0x0,
-}
-
-impl CodecId {
-    #[expect(
-        clippy::as_conversions,
-        reason = "guarantees discriminant layout, and as is the only way to cast enum -> primitive"
-    )]
-    fn as_u8(self) -> u8 {
-        self as u8
-    }
-}
 
 #[cfg_attr(any(feature = "__test", feature = "__bench"), visibility::make(pub))]
 #[derive(Debug)]
@@ -129,6 +110,8 @@ impl Default for UpdateEncoderCodecs {
 pub(crate) struct UpdateEncoder {
     desktop_size: DesktopSize,
     framebuffer: Option<Framebuffer>,
+    /// Whether the client may show something newer than `framebuffer`, drawn by another path.
+    framebuffer_outdated: bool,
     bitmap_updater: Option<BitmapUpdater>,
     /// Negotiated MultifragmentUpdate reassembly buffer size. Used to split
     /// oversized bitmaps into strips that fit within the limit when sent as
@@ -195,7 +178,11 @@ impl UpdateEncoder {
                     nscodec: Some((id, cll)),
                     ..
                 } => BitmapUpdater::NsCodec(NsCodecHandler::new(id, cll)),
-                _ => BitmapUpdater::None(NoneHandler),
+                // No shared codec: send RDP 6.0 compressed bitmap updates,
+                // which every client decodes and which are lossless, rather
+                // than uncompressed surface bits (~25x the bytes on a moving
+                // 1080p window).
+                _ => BitmapUpdater::Bitmap(BitmapHandler::new()),
             }
         } else {
             BitmapUpdater::Bitmap(BitmapHandler::new())
@@ -204,6 +191,7 @@ impl UpdateEncoder {
         Ok(Self {
             desktop_size,
             framebuffer: None,
+            framebuffer_outdated: false,
             bitmap_updater: Some(bitmap_updater),
             max_request_size: usize::try_from(max_request_size)
                 .map_err(|e| ServerError::custom("max_request_size", e))?,
@@ -282,6 +270,63 @@ impl UpdateEncoder {
         EncoderIter {
             encoder: self,
             state: State::Start(update),
+        }
+    }
+
+    /// Encodes `area` again from the desktop this encoder keeps, as the client was last sent it.
+    ///
+    /// The encoder keeps the desktop from the latest bitmap update that covers all of it, with every later update
+    /// applied.
+    /// Before such an update it holds no pixels, and the iterator yields nothing.
+    /// It also yields nothing from [`Self::mark_framebuffer_outdated`] until another such update.
+    pub(crate) fn redraw(&mut self, area: &InclusiveRectangle) -> EncoderIter<'_> {
+        let state = match self
+            .framebuffer
+            .as_ref()
+            .filter(|_| !self.framebuffer_outdated)
+            .and_then(|framebuffer| framebuffer.copy_area(area))
+        {
+            // The area comes from the kept desktop, so comparing it with that would leave nothing to send.
+            Some(bitmap) => State::BitmapDiffs {
+                diffs: self.split_diff(Rect {
+                    x: 0,
+                    y: 0,
+                    width: bitmap.width.get().into(),
+                    height: bitmap.height.get().into(),
+                }),
+                bitmap,
+                pos: 0,
+            },
+            None => State::Ended,
+        };
+        EncoderIter { encoder: self, state }
+    }
+
+    /// Records that the client may show something newer than the desktop this encoder keeps.
+    ///
+    /// Updates are still compared with that desktop.
+    pub(crate) fn mark_framebuffer_outdated(&mut self) {
+        self.framebuffer_outdated = true;
+    }
+
+    /// Whether [`Self::redraw`] has a desktop to encode from.
+    pub(crate) fn can_redraw(&self) -> bool {
+        self.framebuffer.is_some() && !self.framebuffer_outdated
+    }
+
+    /// Drops the desktop this encoder keeps.
+    ///
+    /// Until an update covers the whole desktop again, updates are sent as they are instead of compared with it.
+    pub(crate) fn discard_framebuffer(&mut self) {
+        self.framebuffer = None;
+    }
+
+    /// Sends bitmap updates without their Compressed Data Header, for a client whose General Capability Set has
+    /// `NO_BITMAP_COMPRESSION_HDR` (MS-RDPBCGR 2.2.7.1.1).
+    #[cfg_attr(any(feature = "__test", feature = "__bench"), visibility::make(pub))]
+    pub(crate) fn omit_bitmap_compression_header(&mut self) {
+        if let Some(BitmapUpdater::Bitmap(handler)) = self.bitmap_updater.as_mut() {
+            handler.bitmap.omit_compression_header();
         }
     }
 
@@ -513,7 +558,10 @@ impl UpdateEncoder {
             && bitmap.height.get() == self.desktop_size.height
         {
             match bitmap.try_into() {
-                Ok(framebuffer) => self.framebuffer = Some(framebuffer),
+                Ok(framebuffer) => {
+                    self.framebuffer = Some(framebuffer);
+                    self.framebuffer_outdated = false;
+                }
                 Err(err) => warn!("Failed to convert bitmap to framebuffer: {}", err),
             }
         } else if let Some(fb) = self.framebuffer.as_mut() {
@@ -681,7 +729,7 @@ impl EncoderIter<'_> {
                         }
                         UpdateEncoder::cached_pointer(idx)
                     }
-                    DisplayUpdate::Resize(_) => return None,
+                    DisplayUpdate::Resize(_) | DisplayUpdate::GraphicsResize(_) => return None,
                 },
                 State::BitmapDiffs { diffs, bitmap, pos } => {
                     let Some(rect) = diffs.get(pos) else {
@@ -762,7 +810,7 @@ impl EncoderIter<'_> {
             // pointer shape. Never send a fragmented update that could overflow the
             // client's negotiated reassembly buffer, even if encoding expands it.
             let update = match res {
-                Ok(update) if encoder.max_request_size < update.data.len() => update,
+                Ok(update) if encoder.max_request_size < update.data_len() => update,
                 res => return Some(res),
             };
             // A pointer update is dropped, like one over the negotiated pointer size: the
@@ -770,7 +818,7 @@ impl EncoderIter<'_> {
             // client's screen wrong, so that ends the update stream instead.
             if pointer {
                 debug!(
-                    len = update.data.len(),
+                    len = update.data_len(),
                     max_request_size = encoder.max_request_size,
                     "Dropping pointer update: encoded update exceeds negotiated maximum"
                 );
@@ -780,7 +828,7 @@ impl EncoderIter<'_> {
                 "fast-path update",
                 format!(
                     "encoded update of {} bytes exceeds negotiated maximum of {} bytes",
-                    update.data.len(),
+                    update.data_len(),
                     encoder.max_request_size
                 ),
             )));
@@ -790,7 +838,6 @@ impl EncoderIter<'_> {
 
 #[derive(Debug)]
 enum BitmapUpdater {
-    None(NoneHandler),
     Bitmap(BitmapHandler),
     RemoteFx(RemoteFxHandler),
     #[cfg(feature = "qoi")]
@@ -804,7 +851,6 @@ enum BitmapUpdater {
 impl BitmapUpdater {
     fn handle(&mut self, bitmap: &BitmapUpdate) -> ServerResult<UpdateFragmenter> {
         match self {
-            Self::None(up) => up.handle(bitmap),
             Self::Bitmap(up) => up.handle(bitmap),
             Self::RemoteFx(up) => up.handle(bitmap),
             #[cfg(feature = "qoi")]
@@ -827,23 +873,9 @@ trait BitmapUpdateHandler {
     fn handle(&mut self, bitmap: &BitmapUpdate) -> ServerResult<UpdateFragmenter>;
 }
 
-#[derive(Clone, Debug)]
-struct NoneHandler;
-
-impl BitmapUpdateHandler for NoneHandler {
-    fn handle(&mut self, bitmap: &BitmapUpdate) -> ServerResult<UpdateFragmenter> {
-        let stride = usize::from(bitmap.format.bytes_per_pixel()) * usize::from(bitmap.width.get());
-        let mut data = Vec::with_capacity(stride * usize::from(bitmap.height.get()));
-        for row in bitmap.data.chunks(bitmap.stride.get()).rev() {
-            data.extend_from_slice(&row[..stride]);
-        }
-        set_surface(bitmap, CodecId::None.as_u8(), &data)
-    }
-}
-
-#[derive(Clone)]
 struct BitmapHandler {
     bitmap: BitmapEncoder,
+    buffer: Vec<u8>,
 }
 
 impl fmt::Debug for BitmapHandler {
@@ -856,20 +888,24 @@ impl BitmapHandler {
     fn new() -> Self {
         Self {
             bitmap: BitmapEncoder::new(),
+            buffer: Vec::new(),
         }
     }
 }
 
 impl BitmapUpdateHandler for BitmapHandler {
     fn handle(&mut self, bitmap: &BitmapUpdate) -> ServerResult<UpdateFragmenter> {
-        let mut buffer = vec![0; bitmap.data.len() * 2]; // TODO: estimate bitmap encoded size
+        let min_len = bitmap.data.len() * 2; // TODO: estimate bitmap encoded size
+        if self.buffer.len() < min_len {
+            self.buffer.resize(min_len, 0);
+        }
         let len = loop {
-            match self.bitmap.encode(bitmap, buffer.as_mut_slice()) {
+            match self.bitmap.encode(bitmap, self.buffer.as_mut_slice()) {
                 Err(err) => match err {
                     BitmapEncodeError::Encode(e) => match e.kind() {
                         ironrdp_core::EncodeErrorKind::NotEnoughBytes { .. } => {
-                            buffer.resize(buffer.len() * 2, 0);
-                            debug!("encoder buffer resized to: {}", buffer.len() * 2);
+                            self.buffer.resize(self.buffer.len() * 2, 0);
+                            debug!(len = self.buffer.len(), "Resized bitmap encoder buffer");
                         }
                         _ => return Err(ServerError::encode(e)).with_context("bitmap encode error"),
                     },
@@ -879,8 +915,9 @@ impl BitmapUpdateHandler for BitmapHandler {
             }
         };
 
-        buffer.truncate(len);
-        Ok(UpdateFragmenter::new(UpdateCode::Bitmap, buffer))
+        // INVARIANT: The encoder writes every byte up to `len`, so what an earlier, larger update left past it is never
+        // sent.
+        Ok(UpdateFragmenter::new(UpdateCode::Bitmap, self.buffer[..len].to_vec()))
     }
 }
 

@@ -4,48 +4,16 @@ Automatic classification and review use their canonical check run as a bounded o
 The marker contains only `v1`, the work kind, the exact head SHA, and the workflow run ID and attempt.
 An active owner blocks queued or concurrent duplicate provider work, while a terminal, canceled, or missing owner permits a new claim.
 The owner is the workflow run, so a later attempt of the same run, such as a rerun of failed jobs, continues the lease.
+Admission waits for its own claim to appear in the check-run listing before trusting ownership read from it, and fails visibly if the listing never catches up, so a rerun of the failed jobs can retry.
 This intentionally provides at-least-once model execution rather than artifact recovery, receipts, a transaction ledger, or lifecycle reconciliation.
 The final writer verifies its ownership again, and canonical success remains absorbing for the same head.
+A failed admission reports its failure without a lease, after superseding its own claim, and skips the report while another live run holds a claim for the head.
+That guard is best-effort under check-run listing lag; a concurrent successful review corrects any stale failure state because canonical success remains absorbing.
 Rare partial publication failures require manual repair rather than recovery automation.
-The final writer retries transient GitHub server errors with bounded backoff only for requests whose repetition cannot duplicate a comment, review, check, or dispatch.
+The admission claims and the final writer retry transient GitHub server errors with bounded backoff only for requests whose repetition cannot duplicate a comment, review, check, or dispatch.
 
-The Helmcode key permits at most 25 parallel requests.
-
-Allocate more capacity to slower review pipelines than to fast classifiers:
-
-- Run at most 4 classifier agents in parallel.
-- Run at most 7 reviewer pipelines, each with at most 3 specialist reviews in parallel; a pipeline selecting more specialists runs them in successive waves within its lane.
-
-That totals at most 25 parallel requests at any time: 4 for classifiers and 21 for review pipelines.
+Classification and review have no provider-specific concurrency limits.
 All model-output schemas are internal and unversioned.
-
-For simplicity, derive static concurrency lanes from the pull request number instead of using an external semaphore service.
-
-```text
-classifier-lane = (pr-number % 4) + 1 // 1 through 4
-review-pipeline-lane = (pr-number % 7) + 1 // 1 through 7
-```
-
-At the classifier job level:
-
-```yaml
-concurrency:
-  group: llm-classifier-${{ classifier-lane }}
-  cancel-in-progress: false
-  queue: max
-```
-
-And for the reviewer pipeline job:
-
-```yaml
-concurrency:
-  group: llm-reviewer-pipeline-${{ review-pipeline-lane }}
-  cancel-in-progress: false
-  queue: max
-```
-
-Each reviewer-pipeline lane must lock the entire review pipeline, not each reviewer job.
-The review pipeline must therefore live in a reusable workflow, with lane concurrency on its caller job.
 
 ## Classification
 

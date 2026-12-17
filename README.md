@@ -47,9 +47,10 @@ The additions are a portrait of the server they were built for:
   backend and **cpal audio** (PCM, plus AAC through Media Foundation on Windows), so the
   whole client builds and plays sound with no CMake, NASM, or C compiler:
   `cargo build -p ironrdp-viewer --no-default-features --features rustls-rustcrypto,sound`.
-  Opus (`sound-opus`), RDP-UDP (`udp`), and Kerberos for gateway authentication need a C
-  toolchain and stay out of that build; smart-card CredSSP logon is opt-in (`scard`) for
-  the same reason.
+  Opus (`sound-opus`), Kerberos for gateway authentication, and the subsystems grouped
+  under `c-toolchain` (RDP-UDP, AVD DirectStream, Teams call audio, gateway smart-card
+  sign-in) need a C toolchain and stay out of that build; smart-card CredSSP logon is
+  opt-in (`scard`) for the same reason.
 - Applications that embed the crates get two more controls → CredSSP versions below 5,
   whose key binding CVE-2018-0886 exploited, are refused unless
   `ClientConnector::with_insecure_credssp(true)` (viewer: `--allow-insecure-credssp`) opts
@@ -208,6 +209,7 @@ They are under _Computer Configuration → Administrative Templates → Windows 
 - [ClawTank], an open-source RDP server for macOS with H.264 graphics, virtual displays and an MCP server for agents
 - [`qemu-rdp`][qemu-rdp], an RDP server for QEMU displays
 - [wayshare], a Hyprland desktop sharing server for RDP clients and the macOS Screen Sharing app
+- [Termalin], an SSH client with a built-in RDP client in its desktop apps and in the browser
 - A growing set of community projects building RDP servers and clients on the crate suite
 
 ## Rust version (MSRV)
@@ -224,7 +226,7 @@ Run `cargo xtask --help` for the command list and `cargo xtask bootstrap` to ins
 Run `cargo xtask ci` before opening a pull request; it covers everything CI runs except FFI and .NET checks, which have separate `cargo xtask ffi` commands.
 
 Workspace builds use the native prerequisites listed under [Install with Cargo].
-The web client also needs Node.js >= 24 LTS, and the FFI bindings need the .NET SDK.
+The web client also needs Node.js >= 24 LTS, and the FFI bindings need the .NET 10 SDK.
 
 ## AI-assisted development
 
@@ -255,6 +257,7 @@ Licensed under either [MIT] or [Apache-2.0] at your option.
 [ClawTank]: https://github.com/HMAKT99/ClawTank
 [qemu-rdp]: https://gitlab.com/marcandre.lureau/qemu-display
 [wayshare]: https://github.com/wesleygrimes/wayshare
+[Termalin]: https://termal.in/rdp-client/
 [Debian stable-backports]: https://packages.debian.org/search?suite=all&arch=any&searchon=names&keywords=rust
 [Fedora stable]: https://packages.fedoraproject.org/pkgs/rust/rust/
 [architecture policy]: ./ARCHITECTURE.md#msrv-policy

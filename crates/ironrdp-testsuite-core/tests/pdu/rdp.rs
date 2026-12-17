@@ -1,5 +1,6 @@
 use ironrdp_core::{Encode as _, decode, encode_vec};
 use ironrdp_pdu::rdp::client_info::ClientInfo;
+use ironrdp_pdu::rdp::headers::ShareDataPdu;
 use ironrdp_testsuite_core::capsets::*;
 use ironrdp_testsuite_core::client_info::*;
 use ironrdp_testsuite_core::rdp::*;
@@ -121,6 +122,231 @@ fn from_buffer_rejects_other_under_declared_total_lengths_for_server_font_map() 
 #[test]
 fn from_header_only_buffer_rejects_rdp_pdu_client_font_list() {
     assert!(decode::<ironrdp_pdu::rdp::headers::ShareControlHeader>(&CLIENT_FONT_LIST_BUFFER[..18]).is_err());
+}
+
+// VirtualBox's VRDP declares `totalLength` as 24 on a complete 8550-byte slow-path pointer update.
+// oracle: regression #1536
+#[test]
+fn from_buffer_with_under_declared_total_length_parses_rdp_pdu_pointer() {
+    use ironrdp_core::ReadCursor;
+    use ironrdp_pdu::pointer::{Point16, PointerUpdateData};
+    use ironrdp_pdu::rdp::headers::{ShareControlHeader, ShareControlPdu, ShareDataHeader, ShareDataPdu};
+
+    let hot_spot = Point16 { x: 2, y: 3 };
+    let encoded = vrdp_pointer_pdu(hot_spot);
+    assert_eq!(encoded.len(), 8_550);
+
+    let decoded: ShareControlHeader =
+        decode(&encoded).expect("complete VRDP pointer update with under-declared totalLength");
+
+    let ShareControlPdu::Data(ShareDataHeader {
+        share_data_pdu: ShareDataPdu::Pointer(data),
+        ..
+    }) = decoded.share_control_pdu
+    else {
+        panic!("expected a Pointer Share Data PDU");
+    };
+    let mut cursor = ReadCursor::new(&data);
+    let pointer = ironrdp_pdu::slow_path::decode_slow_path_pointer(&mut cursor).expect("complete pointer payload");
+    assert!(matches!(
+        pointer,
+        PointerUpdateData::New(attr)
+            if attr.xor_bpp == 32
+                && attr.color_pointer.hot_spot == hot_spot
+                && attr.color_pointer.width == VRDP_POINTER_WIDTH
+                && attr.color_pointer.height == VRDP_POINTER_HEIGHT
+                && attr.color_pointer.xor_mask.len() == 8_208
+                && attr.color_pointer.and_mask.len() == 304
+    ));
+    assert!(cursor.is_empty());
+}
+
+// MS-RDPBCGR 2.2.9.1.1.4 defines `TS_PTRMSGTYPE_COLOR` (0x0006) as the 24-bpp slow-path pointer
+// shape update (`TS_COLORPOINTERATTRIBUTE`).
+// oracle: spec MS-RDPBCGR §2.2.9.1.1.4.4
+#[test]
+fn from_buffer_with_under_declared_total_length_parses_rdp_pdu_color_pointer() {
+    use ironrdp_core::ReadCursor;
+    use ironrdp_pdu::pointer::{ColorPointerAttribute, Point16, PointerUpdateData};
+    use ironrdp_pdu::rdp::headers::{
+        ShareControlHeader, ShareControlPdu, ShareDataHeader, ShareDataPdu, VRDP_POINTER_DECLARED_LENGTH,
+    };
+
+    let color_pointer = ColorPointerAttribute {
+        cache_index: 1,
+        hot_spot: Point16 { x: 0, y: 0 },
+        width: 1,
+        height: 1,
+        xor_mask: &[0x10, 0x20, 0x30, 0x00],
+        and_mask: &[0x80, 0x00],
+    };
+    let mut payload = vec![
+        0x06, 0x00, // messageType (TS_PTRMSGTYPE_COLOR)
+        0x00, 0x00, // pad2Octets
+    ];
+    payload.extend(encode_vec(&color_pointer).unwrap());
+    let encoded = data_pdu_declaring(u16::try_from(VRDP_POINTER_DECLARED_LENGTH).unwrap(), 0x1B, &payload);
+
+    let decoded: ShareControlHeader =
+        decode(&encoded).expect("complete Color pointer update with under-declared totalLength");
+
+    let ShareControlPdu::Data(ShareDataHeader {
+        share_data_pdu: ShareDataPdu::Pointer(data),
+        ..
+    }) = decoded.share_control_pdu
+    else {
+        panic!("expected a Pointer Share Data PDU");
+    };
+    let mut cursor = ReadCursor::new(&data);
+    let pointer = ironrdp_pdu::slow_path::decode_slow_path_pointer(&mut cursor).expect("complete color pointer");
+    assert_eq!(pointer, PointerUpdateData::Color(color_pointer));
+    assert!(cursor.is_empty());
+}
+
+// MS-RDPBCGR 2.2.9.1.1.4.4 (encapsulated by `colorPtrAttr` in 2.2.9.1.1.4.5) defines the trailing
+// `pad (1 byte)` field: "An optional 8-bit, unsigned integer. Padding. Values in this field MUST be ignored."
+// oracle: spec MS-RDPBCGR §2.2.9.1.1.4.4
+#[test]
+fn from_buffer_with_optional_pad_and_under_declared_total_length_parses_rdp_pdu_pointer() {
+    use ironrdp_pdu::pointer::Point16;
+    use ironrdp_pdu::rdp::headers::ShareControlHeader;
+
+    let mut encoded = vrdp_pointer_pdu(Point16 { x: 0, y: 0 });
+    encoded.push(0x00);
+
+    decode::<ShareControlHeader>(&encoded).expect("one optional pointer padding octet is valid");
+}
+
+// MS-RDPBCGR 2.2.9.1.1.4.4 defines at most one optional `pad (1 byte)` octet after `andMaskData`.
+// oracle: spec MS-RDPBCGR §2.2.9.1.1.4.4
+#[test]
+fn from_buffer_rejects_extra_trailing_bytes_on_under_declared_pointer() {
+    use ironrdp_pdu::pointer::Point16;
+    use ironrdp_pdu::rdp::headers::ShareControlHeader;
+
+    let mut encoded = vrdp_pointer_pdu(Point16 { x: 0, y: 0 });
+    encoded.extend_from_slice(&[0x00, 0x00]);
+
+    decode::<ShareControlHeader>(&encoded).expect_err("more than one trailing byte is not optional padding");
+}
+
+// oracle: spec MS-RDPBCGR §3.2.5.2
+#[rstest::rstest]
+#[case::zero(0)]
+#[case::min_nonzero(1)]
+#[case::below_headers(17)]
+#[case::header_only(18)]
+#[case::below_vrdp(23)]
+#[case::above_vrdp(25)]
+#[case::one_below_actual(8_549)]
+fn from_buffer_rejects_other_under_declared_total_lengths_for_pointer(#[case] total_length: u16) {
+    use ironrdp_pdu::pointer::Point16;
+    use ironrdp_pdu::rdp::headers::ShareControlHeader;
+
+    let mut encoded = vrdp_pointer_pdu(Point16 { x: 0, y: 0 });
+    encoded[..2].copy_from_slice(&total_length.to_le_bytes());
+
+    let error = decode::<ShareControlHeader>(&encoded).expect_err("unexpected under-declared pointer totalLength");
+
+    assert!(matches!(
+        error.kind(),
+        ironrdp_core::DecodeErrorKind::NotEnoughBytes { received, .. } if *received == usize::from(total_length)
+    ));
+}
+
+// System and Position updates carry no shape attribute body, and Large pointer updates are defined
+// only for Fast-Path (MS-RDPBCGR 2.2.9.1.1.4 vs 2.2.9.1.2.1.11), so none may use VRDP's 24-byte
+// slow-path pointer shape carve-out.
+// oracle: spec MS-RDPBCGR §2.2.9.1.1.4
+#[rstest::rstest]
+#[case::system(&[0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])]
+#[case::position(&[0x03, 0x00, 0x00, 0x00, 0x40, 0x00, 0x80, 0x00])]
+#[case::large(&[
+    0x09, 0x00, 0x00, 0x00, // messageType (Large) + pad2Octets
+    24, 0x00, // xorBpp
+    0x00, 0x00, // cacheIndex
+    0x00, 0x00, 0x00, 0x00, // hotSpot
+    0x01, 0x00, 0x01, 0x00, // width = 1, height = 1
+    0x02, 0x00, 0x00, 0x00, // lengthAndMask = 2
+    0x04, 0x00, 0x00, 0x00, // lengthXorMask = 4
+    0xFF, 0xFF, 0xFF, 0x00, // xorMaskData
+    0x80, 0x00, // andMaskData
+])]
+fn from_buffer_rejects_non_slow_path_shape_pointers_with_vrdp_total_length(#[case] pointer_payload: &[u8]) {
+    use ironrdp_pdu::rdp::headers::ShareControlHeader;
+
+    let encoded = data_pdu_declaring(24, 0x1B, pointer_payload);
+
+    decode::<ShareControlHeader>(&encoded).expect_err("non-slow-path-shape pointer updates must be rejected");
+}
+
+// oracle: spec MS-RDPBCGR §2.2.9.1.1.4.4
+#[test]
+fn from_buffer_rejects_truncated_pointer_with_vrdp_total_length() {
+    use ironrdp_pdu::pointer::Point16;
+    use ironrdp_pdu::rdp::headers::ShareControlHeader;
+
+    let mut encoded = vrdp_pointer_pdu(Point16 { x: 0, y: 0 });
+    encoded.pop();
+
+    decode::<ShareControlHeader>(&encoded).expect_err("truncated pointer mask must fail");
+}
+
+// oracle: spec MS-RDPBCGR §2.2.9.1.1.4
+#[test]
+fn from_buffer_rejects_invalid_pointer_message_type_with_vrdp_total_length() {
+    use ironrdp_pdu::pointer::Point16;
+    use ironrdp_pdu::rdp::headers::ShareControlHeader;
+
+    let mut encoded = vrdp_pointer_pdu(Point16 { x: 0, y: 0 });
+    encoded[18..20].copy_from_slice(&0xFFFFu16.to_le_bytes());
+
+    decode::<ShareControlHeader>(&encoded).expect_err("unknown pointer messageType must fail");
+}
+
+// oracle: spec MS-RDPBCGR §3.2.5.2
+#[test]
+fn from_buffer_rejects_compressed_pointer_with_vrdp_total_length() {
+    use ironrdp_pdu::pointer::Point16;
+    use ironrdp_pdu::rdp::headers::{CompressionFlags, ShareControlHeader};
+
+    let mut encoded = vrdp_pointer_pdu(Point16 { x: 0, y: 0 });
+    encoded[15] = CompressionFlags::COMPRESSED.bits();
+
+    decode::<ShareControlHeader>(&encoded).expect_err("compressed pointer payload cannot be validated before decode");
+}
+
+// oracle: spec MS-RDPBCGR §3.2.5.2
+#[test]
+fn from_buffer_rejects_non_pointer_data_pdu_with_vrdp_total_length() {
+    use ironrdp_pdu::rdp::headers::ShareControlHeader;
+
+    let encoded = data_pdu_declaring(24, 0x22, &[0x00; 8]);
+
+    decode::<ShareControlHeader>(&encoded).expect_err("Play Sound PDU must not use VRDP pointer exception");
+}
+
+// oracle: spec MS-RDPBCGR §2.2.8.1.1.1.1
+#[test]
+fn over_declared_total_length_consumes_trailing_padding() {
+    use ironrdp_core::{Decode as _, ReadCursor};
+    use ironrdp_pdu::rdp::headers::ShareControlHeader;
+
+    let with_padding = data_pdu_declaring(22, 0x25, &[0x00; 4]);
+    let mut cursor = ReadCursor::new(&with_padding);
+
+    ShareControlHeader::decode(&mut cursor).expect("declared trailing padding is present");
+    assert!(cursor.is_empty(), "declared trailing padding must be consumed");
+}
+
+// oracle: spec MS-RDPBCGR §3.2.5.2
+#[test]
+fn over_declared_total_length_rejects_missing_padding() {
+    use ironrdp_pdu::rdp::headers::ShareControlHeader;
+
+    let missing_padding = data_pdu_declaring(22, 0x25, &[]);
+
+    decode::<ShareControlHeader>(&missing_padding).expect_err("declared padding is missing from the buffer");
 }
 
 #[test]
@@ -537,4 +763,132 @@ fn bitmap_cache_v3_round_trip_does_not_panic() {
 
     let encoded = encode_vec(&decoded).expect("re-encode must not panic");
     assert_eq!(encoded, input, "round-trip must reproduce the original bytes");
+}
+
+// oracle: reference microsoft/FreeRDP-mirror@f31f15e7cc3d:libfreerdp/core/settings.c
+#[test]
+fn window_list_capability_from_freerdp_decodes_as_supported_ex() {
+    use ironrdp_pdu::rdp::capability_sets::{WindowList, WindowSupportLevel};
+
+    // FreeRDP servers set wndSupportLevel to WINDOW_LEVEL_SUPPORTED | WINDOW_LEVEL_SUPPORTED_EX.
+    let buffer = [
+        0x03, 0x00, 0x00, 0x00, // wndSupportLevel
+        0x03, // numIconCaches
+        0x0c, 0x00, // numIconCacheEntries
+    ];
+
+    let window_list: WindowList = decode(buffer.as_slice()).expect("decode the FreeRDP window list capability");
+
+    assert_eq!(window_list.support_level, WindowSupportLevel::SupportedEx);
+}
+
+/// Shares the headers of the raw-buffer share data PDU tests below.
+fn raw_buffer_share_control_header(
+    pdu: ShareDataPdu,
+    pdu_source: u16,
+) -> ironrdp_pdu::rdp::headers::ShareControlHeader {
+    use ironrdp_pdu::rdp::client_info::CompressionType;
+    use ironrdp_pdu::rdp::headers::{
+        CompressionFlags, ShareControlHeader, ShareControlPdu, ShareDataHeader, StreamPriority,
+    };
+
+    ShareControlHeader {
+        share_control_pdu: ShareControlPdu::Data(ShareDataHeader {
+            share_data_pdu: pdu,
+            stream_priority: StreamPriority::Medium,
+            compression_flags: CompressionFlags::empty(),
+            compression_type: CompressionType::K8,
+        }),
+        pdu_source,
+        share_id: 0x0001_03ea,
+    }
+}
+
+const SERVER_CHANNEL_ID: u16 = 0x03ea;
+
+// The share data PDUs that IronRDP carries as raw payload buffers must encode back to the PDU they
+// were built from, at the length `size()` reports, under their own pduType2.
+// oracle: property round-trip
+// oracle: spec MS-RDPBCGR §2.2.8.1.1.1.2 (pduType2 values)
+#[rstest::rstest]
+#[case::update(ShareDataPdu::Update(vec![0x03, 0x00, 0x00, 0x00]), SERVER_CHANNEL_ID, 0x02)]
+#[case::pointer(ShareDataPdu::Pointer(vec![0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]), SERVER_CHANNEL_ID, 0x1b)]
+#[case::play_sound(ShareDataPdu::PlaySound(vec![0xfa, 0x00, 0x00, 0x00, 0xb8, 0x01, 0x00, 0x00]), SERVER_CHANNEL_ID, 0x22)]
+#[case::set_keyboard_indicators(ShareDataPdu::SetKeyboardIndicators(vec![0x00, 0x00, 0x06, 0x00]), SERVER_CHANNEL_ID, 0x29)]
+#[case::bitmap_cache_persistent_list(ShareDataPdu::BitmapCachePersistentList(vec![0; 24]), 0x03ef, 0x2b)]
+#[case::bitmap_cache_error(ShareDataPdu::BitmapCacheErrorPdu(vec![0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]), SERVER_CHANNEL_ID, 0x2c)]
+#[case::set_keyboard_ime_status(ShareDataPdu::SetKeyboardImeStatus(vec![0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x19, 0x00, 0x00, 0x00]), SERVER_CHANNEL_ID, 0x2d)]
+#[case::offscreen_cache_error(ShareDataPdu::OffscreenCacheErrorPdu(vec![0x01, 0x00, 0x00, 0x00]), SERVER_CHANNEL_ID, 0x2e)]
+#[case::draw_nine_grid_error(ShareDataPdu::DrawNineGridErrorPdu(vec![0x01, 0x00, 0x00, 0x00]), SERVER_CHANNEL_ID, 0x30)]
+#[case::draw_gdiplus_error(ShareDataPdu::DrawGdiPusErrorPdu(vec![0x01, 0x00, 0x00, 0x00]), SERVER_CHANNEL_ID, 0x31)]
+// oracle: spec MS-RDPBCGR §2.2.4.1.1 (pduSource and arcStatus MUST be zero)
+#[case::arc_status(ShareDataPdu::ArcStatusPdu(vec![0x00, 0x00, 0x00, 0x00]), 0, 0x32)]
+// oracle: spec MS-RDPBCGR §2.2.5.2 (pduSource MUST be zero)
+#[case::status_info(ShareDataPdu::StatusInfoPdu(vec![0x01, 0x04, 0x00, 0x00]), 0, 0x36)]
+fn raw_buffer_share_data_pdus_round_trip(#[case] pdu: ShareDataPdu, #[case] pdu_source: u16, #[case] pdu_type2: u8) {
+    use ironrdp_pdu::rdp::headers::ShareControlHeader;
+
+    /// totalLength, pduType, pduSource, shareId, pad1, streamId and uncompressedLength come first.
+    const PDU_TYPE2_OFFSET: usize = 14;
+
+    let header = raw_buffer_share_control_header(pdu, pdu_source);
+
+    let encoded = encode_vec(&header).expect("raw-buffer share data PDUs encode");
+    assert_eq!(encoded.len(), header.size());
+    assert_eq!(encoded[PDU_TYPE2_OFFSET], pdu_type2);
+
+    let decoded: ShareControlHeader = decode(&encoded).expect("the encoded PDU decodes");
+    assert_eq!(decoded, header);
+}
+
+// Auto-Reconnect Status and Status Info PDUs are refused under a nonzero pduSource.
+// oracle: spec MS-RDPBCGR §2.2.4.1.1 (pduSource MUST be zero)
+// oracle: spec MS-RDPBCGR §2.2.5.2 (pduSource MUST be zero)
+#[rstest::rstest]
+#[case::arc_status(ShareDataPdu::ArcStatusPdu(vec![0x00, 0x00, 0x00, 0x00]))]
+#[case::status_info(ShareDataPdu::StatusInfoPdu(vec![0x01, 0x04, 0x00, 0x00]))]
+fn zero_pdu_source_share_data_pdus_reject_another_pdu_source(#[case] pdu: ShareDataPdu) {
+    let header = raw_buffer_share_control_header(pdu, SERVER_CHANNEL_ID);
+
+    let error = encode_vec(&header).expect_err("a nonzero pduSource is refused");
+    assert!(error.to_string().contains("pduSource"), "{error}");
+}
+
+// A compressed body is decompressed on decode; encoding one back is not supported.
+// oracle: mutant guard against encoding a compressed Share Data PDU body as if it were raw
+#[test]
+fn compressed_share_data_pdu_does_not_encode() {
+    use ironrdp_pdu::rdp::headers::ShareDataPduType;
+
+    let header = raw_buffer_share_control_header(
+        ShareDataPdu::Compressed {
+            pdu_type: ShareDataPduType::Update,
+            data: vec![0x03, 0x00, 0x00, 0x00],
+        },
+        SERVER_CHANNEL_ID,
+    );
+
+    encode_vec(&header).expect_err("compressed share data PDUs do not encode");
+}
+
+// oracle: spec MS-RDPBCGR §2.2.5.2 (pduType2 0x36, zero pduSource, statusCode), §2.2.8.1.1.1.1 and
+// §2.2.8.1.1.1.2 (header layout); uncompressedLength counts the body, as in CLIENT_SYNCHRONIZE_BUFFER
+#[test]
+fn raw_buffer_status_info_pdu_encodes_to_the_wire_layout() {
+    let header = raw_buffer_share_control_header(ShareDataPdu::StatusInfoPdu(vec![0x03, 0x04, 0x00, 0x00]), 0);
+
+    let expected = [
+        0x16, 0x00, // ShareControlHeader::totalLength
+        0x17, 0x00, // ShareControlHeader::pduType: PDUTYPE_DATAPDU | TS_PROTOCOL_VERSION
+        0x00, 0x00, // ShareControlHeader::pduSource
+        0xea, 0x03, 0x01, 0x00, // shareId
+        0x00, // pad1
+        0x02, // streamId: STREAM_MED (STREAM_LOW is 0x01, STREAM_HI 0x04)
+        0x04, 0x00, // uncompressedLength
+        0x36, // pduType2: PDUTYPE2_STATUS_INFO_PDU
+        0x00, // compressedType
+        0x00, 0x00, // compressedLength
+        0x03, 0x04, 0x00, 0x00, // statusCode: TS_STATUS_BRINGING_SESSION_ONLINE
+    ];
+    assert_eq!(encode_vec(&header).unwrap(), expected);
 }

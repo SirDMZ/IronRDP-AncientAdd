@@ -12,8 +12,8 @@ use pdu::efs::{
     ClientDriveSetVolumeInformationResponse, ClientNameRequest, ClientNameRequestUnicodeFlag, CoreCapability,
     CoreCapabilityKind, DEFAULT_PRINTER_DRIVER_NAME, DeviceAnnounceHeader, DeviceCloseResponse, DeviceControlRequest,
     DeviceControlResponse, DeviceCreateResponse, DeviceIoRequest, DeviceIoResponse, DeviceType, Devices, Information,
-    MajorFunction, NtStatus, PrinterIoRequest, ServerDeviceAnnounceResponse, UnsupportedDriveIoRequest,
-    VERSION_MINOR_12, VERSION_MINOR_RDP51, VersionAndIdPdu, VersionAndIdPduKind,
+    MajorFunction, NtStatus, PrinterIoRequest, ServerDeviceAnnounceResponse, UnknownMajorFunctionRequest,
+    UnsupportedDriveIoRequest, VERSION_MINOR_12, VERSION_MINOR_RDP51, VersionAndIdPdu, VersionAndIdPduKind,
 };
 use pdu::epc::{PrinterCacheData, PrinterUsingXps};
 use pdu::esc::{ScardCall, ScardIoCtlCode};
@@ -104,6 +104,17 @@ impl_as_any!(Rdpdr);
 
 impl Rdpdr {
     pub const NAME: ChannelName = ChannelName::from_static(b"rdpdr\0\0\0");
+
+    /// Name of the dynamic virtual channel that carries the device redirection PDUs in place of the `rdpdr` static channel.
+    ///
+    /// Each DVC message carries one complete PDU, starting with its `RDPDR_HEADER`, so this processor runs on the channel
+    /// unchanged, for example through `ironrdp_dvc::SvcOverDvc`.
+    /// No capability announces the channel: the Windows App client omits the `rdpdr` static channel and listens on this one instead.
+    /// See [`PROTOCOL.md`] for the observed client behavior.
+    ///
+    /// [`PROTOCOL.md`]: https://github.com/Devolutions/IronRDP/blob/master/crates/ironrdp-rdpdr/PROTOCOL.md
+    // UNTESTED: that a server opens this channel when the client network data lacks `rdpdr`, without other configuration.
+    pub const DVC_CHANNEL_NAME: &str = "RDPDR";
 
     /// Creates a new [`Rdpdr`].
     pub fn new(backend: Box<dyn RdpdrBackend>, computer_name: String) -> Self {
@@ -605,6 +616,10 @@ impl Rdpdr {
             .zip(device_ids)
             .partition(|(device, _)| !announce_all_devices && device.device_type() == DeviceType::Serial);
         let mut messages = self.announce_batches([other, serial])?;
+        if messages.is_empty() {
+            // MS-RDPEFS 3.1.3 requires an initial device list even when none are ready.
+            messages = self.announce_devices(Vec::new(), Vec::new())?;
+        }
 
         self.client_id_confirmed = true;
         self.post_logon_devices_announced = announce_all_devices;
@@ -1134,6 +1149,39 @@ impl Rdpdr {
         message
     }
 
+    /// Completes a Device I/O Request whose MajorFunction this crate does not know, for a device
+    /// that is announced and not rejected; for any other device it is ignored like other requests.
+    fn handle_unknown_major_function(&self, req: UnknownMajorFunctionRequest) -> Vec<SvcMessage> {
+        if self.device_list.for_device_type(req.device_id).is_err()
+            || self.rejected_device_ids.contains(&req.device_id)
+            || !self.device_is_announced(req.device_id)
+        {
+            warn!(
+                device_id = req.device_id,
+                completion_id = req.completion_id,
+                major_function = format_args!("{:#010x}", req.major_function),
+                "Ignoring IRP with an unknown MajorFunction for a device that is not served"
+            );
+            return Vec::new();
+        }
+        debug!(
+            device_id = req.device_id,
+            completion_id = req.completion_id,
+            major_function = format_args!("{:#010x}", req.major_function),
+            "Completing IRP with an unknown MajorFunction"
+        );
+
+        // > If the request contains MajorFunction or MinorFunction fields that are not described by this
+        // > protocol, the request SHOULD be completed with a Device I/O Response message that has the
+        // > IoStatus field set to STATUS_UNSUCCESSFUL.
+        // source: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/9925f2e4-8d5a-4777-a41a-7ba6ef6e8bff
+        vec![SvcMessage::from(DeviceIoCompletion::Bare(DeviceIoResponse {
+            device_id: req.device_id,
+            completion_id: req.completion_id,
+            io_status: NtStatus::UNSUCCESSFUL,
+        }))]
+    }
+
     /// Persists a `PAKID_PRN_CACHE_DATA` message ([MS-RDPEPC 3.2.5.1.3] to 3.2.5.1.6).
     ///
     /// Entries are keyed by the local queue name and record the name the server gave the
@@ -1266,6 +1314,9 @@ fn printer_announce_flags(printer: &RdpdrPrinter) -> u32 {
     if printer.network() {
         flags |= pdu::efs::RDPDR_PRINTER_ANNOUNCE_FLAG_NETWORKPRINTER;
     }
+    if printer.xps() {
+        flags |= pdu::efs::RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT;
+    }
     flags
 }
 
@@ -1289,14 +1340,36 @@ impl SvcProcessor for Rdpdr {
                 return Ok(vec![]);
             }
             PacketId::PrnUsingXps => {
-                // [MS-RDPEPC 3.2.5.1.2] Only printers announced with XPSFORMAT can be switched to
-                // XPS mode, and this client never sets that flag.
+                // [MS-RDPEPC 3.2.5.1.2] Only printers announced with XPSFORMAT can be switched to XPS mode.
                 let pdu = PrinterUsingXps::decode_body(&mut src).map_err(|e| decode_err!(e))?;
-                warn!(
-                    printer_id = pdu.printer_id,
-                    "Ignoring XPS mode request for a printer announced without XPS support"
-                );
+                let announced_with_xps = self
+                    .printers
+                    .iter()
+                    .any(|redirected| redirected.printer.device_id() == pdu.printer_id && redirected.printer.xps());
+                if !announced_with_xps {
+                    warn!(
+                        printer_id = pdu.printer_id,
+                        "Ignoring XPS mode request for a printer announced without XPS support"
+                    );
+                    return Ok(vec![]);
+                }
+                debug!(printer_id = pdu.printer_id, "Server switched the printer to XPS mode");
+                if let Some(backend) = self.backend.as_mut() {
+                    backend.handle_printer_using_xps(pdu.printer_id)?;
+                }
                 return Ok(vec![]);
+            }
+            // [MS-RDPEFS] 3.1.5.2: a MajorFunction this crate does not know is completed, not a decode
+            // error that would end the session.
+            PacketId::CoreDeviceIoRequest => {
+                let req = DeviceIoRequest::decode_or_unknown(&mut src).map_err(|e| decode_err!(e))?;
+                return match req {
+                    Ok(req) => {
+                        debug!(?req, "Received DeviceIoRequest");
+                        self.handle_device_io_request(req, &mut src)
+                    }
+                    Err(unknown) => Ok(self.handle_unknown_major_function(unknown)),
+                };
             }
             _ => {}
         }
@@ -1438,6 +1511,15 @@ mod tests {
         u32::from_le_bytes(bytes[offset..offset + 4].try_into().expect("four-byte integer"))
     }
 
+    // oracle: spec MS-RDPEFS §2.2.2.9
+    fn assert_empty_device_announce(messages: &[SvcMessage]) {
+        assert_eq!(messages.len(), 1);
+        assert_eq!(
+            messages[0].encode_unframed_pdu().expect("encode device announce"),
+            [0x72, 0x44, 0x41, 0x44, 0, 0, 0, 0]
+        );
+    }
+
     fn encoded_server_announce(client_id: u32) -> Vec<u8> {
         encode_vec(&RdpdrPdu::VersionAndIdPdu(VersionAndIdPdu {
             version_major: 1,
@@ -1492,11 +1574,10 @@ mod tests {
             8,
         );
         assert_eq!(client_id, 0x1234);
-        assert!(
-            rdpdr
+        assert_empty_device_announce(
+            &rdpdr
                 .process(&encoded_server_client_id_confirm(client_id))
-                .expect("process server client ID confirm")
-                .is_empty()
+                .expect("process server client ID confirm"),
         );
         assert_eq!(
             rdpdr
@@ -1513,6 +1594,7 @@ mod tests {
         );
     }
 
+    // oracle: spec MS-RDPEFS §2.2.2.9 and §2.2.1.3
     #[test]
     fn user_logged_on_before_client_id_confirm_is_deferred() {
         let mut rdpdr = Rdpdr::new(Box::new(TrackingBackend::default()), "test".to_owned())
@@ -1534,13 +1616,15 @@ mod tests {
                 .user_logged_on_calls,
             0
         );
-        assert_eq!(
-            rdpdr
-                .process(&encoded_server_client_id_confirm(0x1234))
-                .expect("process server client ID confirm")
-                .len(),
-            1
-        );
+        let responses = rdpdr
+            .process(&encoded_server_client_id_confirm(0x1234))
+            .expect("process server client ID confirm");
+        assert_eq!(responses.len(), 2);
+        assert_empty_device_announce(&responses[..1]);
+        let drive = responses[1].encode_unframed_pdu().expect("encode drive announce");
+        assert_eq!(&drive[..4], &[0x72, 0x44, 0x41, 0x44]);
+        assert_eq!(read_u32(&drive, 4), 1);
+        assert_eq!(read_u32(&drive, 12), 42);
         assert!(
             rdpdr
                 .process(&encoded_server_device_announce_response(42, NtStatus::SUCCESS))
@@ -1577,11 +1661,10 @@ mod tests {
         rdpdr
             .process(&encoded_server_announce(0x5678))
             .expect("process replacement server announce");
-        assert!(
-            rdpdr
+        assert_empty_device_announce(
+            &rdpdr
                 .process(&encoded_server_client_id_confirm(0x5678))
-                .expect("process server client ID confirm")
-                .is_empty()
+                .expect("process server client ID confirm"),
         );
         assert_eq!(
             rdpdr
@@ -1620,15 +1703,14 @@ mod tests {
                 })
                 .is_err()
         );
-        assert!(
-            rdpdr
+        assert_empty_device_announce(
+            &rdpdr
                 .handle_client_id_confirm(VersionAndIdPdu {
                     client_id,
                     kind: VersionAndIdPduKind::ServerClientIdConfirm,
                     ..server_announce
                 })
-                .expect("confirm generated client ID")
-                .is_empty()
+                .expect("confirm generated client ID"),
         );
     }
 

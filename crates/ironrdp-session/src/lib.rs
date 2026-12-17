@@ -12,8 +12,9 @@ pub mod x224;
 
 mod active_stage;
 mod autodetect;
+mod gdi;
 mod palette;
-#[cfg(feature = "qoiz")]
+#[cfg(any(feature = "qoiz-zrip", feature = "qoiz-zstd"))]
 mod qoiz;
 
 use core::fmt;
@@ -25,8 +26,12 @@ pub use active_stage::{
     composite_graphics_pipeline, encode_fastpath_input,
 };
 pub use fast_path::{BulkDecompressionErrorKind, FastPathBulkDecompressionFailure};
-#[cfg(all(feature = "__test", feature = "qoiz"))]
-pub use qoiz::Decompressor as QoizDecompressor;
+pub use gdi::DrawingOrdersConfig;
+
+#[cfg(all(feature = "__test", feature = "qoiz-zrip"))]
+pub use crate::qoiz::zrip_backend::Decompressor as ZripDecompressor;
+#[cfg(all(feature = "__test", feature = "qoiz-zstd"))]
+pub use crate::qoiz::zstd_safe_backend::Decompressor as ZstdSafeDecompressor;
 
 pub type SessionResult<T> = Result<T, SessionError>;
 

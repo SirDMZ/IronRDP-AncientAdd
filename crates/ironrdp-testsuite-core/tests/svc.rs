@@ -13,11 +13,12 @@ use ironrdp_svc::{
     make_channel_options,
 };
 use proptest::prelude::*;
+use rstest::rstest;
 
 const UNFRAGMENTED_MISMATCH: &str = "unfragmented channel data does not match its declared length";
 const EXCEEDS_DECLARED: &str = "channel fragment sequence exceeds its declared length";
 const TERMINAL_MISMATCH: &str = "terminal channel fragment does not match its declared length";
-const EXCEEDS_MAX_SIZE: &str = "static channel message exceeds configured maximum size";
+pub(crate) const EXCEEDS_MAX_SIZE: &str = "static channel message exceeds configured maximum size";
 
 #[derive(Debug)]
 struct RuntimeChannel {
@@ -97,7 +98,7 @@ impl<const ID: usize> SvcProcessor for TypedChannel<ID> {
     }
 }
 
-fn channel_chunk(data: &[u8], length: u32, flags: ChannelControlFlags) -> Vec<u8> {
+pub(crate) fn channel_chunk(data: &[u8], length: u32, flags: ChannelControlFlags) -> Vec<u8> {
     let mut chunk = encode_vec(&ChannelPduHeader { length, flags }).expect("channel header should encode");
     chunk.extend_from_slice(data);
     chunk
@@ -185,7 +186,7 @@ fn expect_delivered(
     );
 }
 
-fn expect_invalid_length(
+pub(crate) fn expect_invalid_length(
     channel: &mut StaticVirtualChannel,
     data: &[u8],
     length: u32,
@@ -673,6 +674,101 @@ proptest! {
 }
 
 #[test]
+fn static_channel_decompresses_chunks_before_reassembly() {
+    let mut channel = StaticVirtualChannel::new(ContextChannel::new(Some(7), None));
+    let compressed = ChannelControlFlags::PACKET_COMPRESSED;
+    let mut calls = 0;
+    let mut decompress = |chunk: &[u8], flags: ChannelControlFlags| {
+        calls += 1;
+        assert!(flags.contains(compressed));
+        Ok(match chunk {
+            b"abc" => b"hello ".to_vec(),
+            b"de" => b"world".to_vec(),
+            other => panic!("unexpected compressed chunk {other:?}"),
+        })
+    };
+
+    let reply = channel
+        .process_with_decompression(
+            &channel_chunk(b"abc", 11, ChannelControlFlags::FLAG_FIRST | compressed),
+            &mut decompress,
+        )
+        .expect("first compressed chunk should be accepted");
+    assert!(reply.is_empty());
+
+    let reply = channel
+        .process_with_decompression(
+            &channel_chunk(b"de", 11, ChannelControlFlags::FLAG_LAST | compressed),
+            &mut decompress,
+        )
+        .expect("last compressed chunk should complete the message");
+
+    assert_eq!(reply.len(), 1);
+    assert_eq!(delivered(&channel), &[(7, b"hello world".to_vec())]);
+    assert_eq!(calls, 2);
+}
+
+#[test]
+fn static_channel_invokes_decompressor_for_flush_only_chunks() {
+    let mut channel = StaticVirtualChannel::new(ContextChannel::new(Some(7), None));
+    let mut calls = Vec::new();
+    let mut decompress = |chunk: &[u8], flags: ChannelControlFlags| {
+        calls.push(flags);
+        Ok(chunk.to_vec())
+    };
+
+    let reply = channel
+        .process_with_decompression(
+            &channel_chunk(
+                b"before",
+                6,
+                ChannelControlFlags::FLAG_FIRST
+                    | ChannelControlFlags::FLAG_LAST
+                    | ChannelControlFlags::PACKET_COMPRESSED,
+            ),
+            &mut decompress,
+        )
+        .expect("a compressed chunk should be accepted");
+    assert_eq!(reply.len(), 1);
+
+    let reply = channel
+        .process_with_decompression(
+            &channel_chunk(
+                b"reset",
+                5,
+                ChannelControlFlags::FLAG_FIRST | ChannelControlFlags::FLAG_LAST | ChannelControlFlags::PACKET_FLUSHED,
+            ),
+            &mut decompress,
+        )
+        .expect("a flush-only chunk should be accepted");
+    assert_eq!(reply.len(), 1);
+
+    let reply = channel
+        .process_with_decompression(
+            &channel_chunk(
+                b"after",
+                5,
+                ChannelControlFlags::FLAG_FIRST
+                    | ChannelControlFlags::FLAG_LAST
+                    | ChannelControlFlags::PACKET_COMPRESSED,
+            ),
+            &mut decompress,
+        )
+        .expect("a compressed chunk after the flush should be accepted");
+    assert_eq!(reply.len(), 1);
+
+    assert_eq!(
+        delivered(&channel),
+        &[(7, b"before".to_vec()), (7, b"reset".to_vec()), (7, b"after".to_vec())]
+    );
+    assert_eq!(calls.len(), 3, "the flush-only chunk must reach the decompressor");
+    assert!(calls[0].contains(ChannelControlFlags::PACKET_COMPRESSED));
+    assert!(calls[1].contains(ChannelControlFlags::PACKET_FLUSHED));
+    assert!(!calls[1].contains(ChannelControlFlags::PACKET_COMPRESSED));
+    assert!(calls[2].contains(ChannelControlFlags::PACKET_COMPRESSED));
+}
+
+#[test]
 fn static_channel_chunks_show_protocol_header_only_when_requested() {
     // Windows drops multi-chunk RDPDR PDUs that carry CHANNEL_FLAG_SHOW_PROTOCOL, so chunking
     // must not add it on its own.
@@ -830,4 +926,79 @@ fn session_encodes_messages_for_runtime_channel_name() {
         .0;
 
     assert_eq!(request.channel_id, 1005);
+}
+
+fn set_channel(set: &mut StaticChannelSet) -> &mut StaticVirtualChannel {
+    set.get_by_type_mut::<ContextChannel>().expect("context channel")
+}
+
+/// A set holding `channel`, bounded at `limit` before the channel is inserted.
+fn limit_then_insert(limit: usize, channel: ContextChannel) -> StaticChannelSet {
+    let mut set = StaticChannelSet::new();
+    set.set_max_message_size(limit);
+    set.insert(channel);
+    set
+}
+
+/// A set holding `channel`, bounded at `limit` after the channel is inserted.
+fn insert_then_limit(limit: usize, channel: ContextChannel) -> StaticChannelSet {
+    let mut set = StaticChannelSet::new();
+    set.insert(channel);
+    set.set_max_message_size(limit);
+    set
+}
+
+type BoundedSet = fn(usize, ContextChannel) -> StaticChannelSet;
+
+#[rstest]
+// oracle: mutant applying a set's message limit only to channels inserted before, or only after, it was set.
+#[case::set_limit(8, None)]
+// oracle: mutant taking the larger of a processor's own message limit and the set's.
+#[case::stricter_processor_limit(32, Some(8))]
+fn a_message_over_the_limit_in_force_is_refused(
+    #[case] set_limit: usize,
+    #[case] processor_limit: Option<usize>,
+    #[values(limit_then_insert, insert_then_limit)] bounded_set: BoundedSet,
+) {
+    let mut set = bounded_set(set_limit, ContextChannel::new(Some(1), processor_limit));
+    expect_invalid_length(
+        set_channel(&mut set),
+        b"a",
+        16,
+        ChannelControlFlags::FLAG_FIRST,
+        EXCEEDS_MAX_SIZE,
+    );
+}
+
+// oracle: mutant ignoring a set's message limit for a runtime-defined channel.
+#[test]
+fn a_set_limit_bounds_a_runtime_defined_channel() {
+    let mut set = StaticChannelSet::new();
+    set.set_max_message_size(8);
+    let key = set
+        .insert_dynamic(RuntimeChannel::new("runtime", ChannelOptions::empty()))
+        .expect("dynamic key");
+    expect_invalid_length(
+        set.get_by_key_mut(key).expect("runtime channel"),
+        b"a",
+        16,
+        ChannelControlFlags::FLAG_FIRST,
+        EXCEEDS_MAX_SIZE,
+    );
+}
+
+// oracle: mutant applying a set's message limit over a processor's own, for a channel inserted before or after the
+// limit is set.
+#[rstest]
+#[case::inserted_later(limit_then_insert)]
+#[case::already_inserted(insert_then_limit)]
+fn a_processor_limit_takes_precedence_over_the_set_limit(#[case] bounded_set: BoundedSet) {
+    let mut set = bounded_set(8, ContextChannel::new(Some(1), Some(32)));
+    expect_delivered(
+        set_channel(&mut set),
+        &[0; 16],
+        16,
+        ChannelControlFlags::FLAG_FIRST | ChannelControlFlags::FLAG_LAST,
+        1,
+    );
 }

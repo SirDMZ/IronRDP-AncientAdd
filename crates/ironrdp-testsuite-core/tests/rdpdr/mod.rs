@@ -1,5 +1,8 @@
 mod port;
 
+use core::panic::AssertUnwindSafe;
+use std::sync::{Arc, Mutex};
+
 use ironrdp_core::{DecodeErrorKind, ReadCursor, WriteCursor, encode_vec, impl_as_any};
 use ironrdp_pdu::PduResult;
 use ironrdp_rdpdr::pdu::RdpdrPdu;
@@ -24,8 +27,9 @@ use ironrdp_rdpdr::pdu::efs::{
     SharedAccess, VERSION_MINOR_RDP51, VersionAndIdPdu, VersionAndIdPduKind,
 };
 use ironrdp_rdpdr::pdu::esc::{ReturnCode, ScardCall, ScardIoCtlCode};
-use ironrdp_rdpdr::server::{NoopRdpdrServerBackend, RdpdrServer, RdpdrServerBackend};
+use ironrdp_rdpdr::server::{NoopRdpdrServerBackend, RdpdrServer, RdpdrServerBackend, RdpdrServerMessage};
 use ironrdp_rdpdr::{NoopRdpdrBackend, Rdpdr, RdpdrBackend};
+use rstest::rstest;
 
 mod printer;
 
@@ -37,7 +41,7 @@ fn encode_to_vec(size: usize, f: impl FnOnce(&mut WriteCursor<'_>) -> ironrdp_co
     f(&mut WriteCursor::new(&mut buf)).unwrap();
     buf
 }
-use ironrdp_svc::{SvcMessage, SvcProcessor as _};
+use ironrdp_svc::{StaticVirtualChannel, SvcMessage, SvcProcessor as _};
 
 #[derive(Debug, Default)]
 struct ResetTrackingRdpdrBackend {
@@ -115,6 +119,15 @@ fn encoded_server_client_id_confirm(client_id: u32) -> Vec<u8> {
         kind: VersionAndIdPduKind::ServerClientIdConfirm,
     }))
     .unwrap()
+}
+
+// oracle: spec MS-RDPEFS §2.2.2.9
+fn assert_empty_device_announce(messages: &[SvcMessage]) {
+    assert_eq!(messages.len(), 1);
+    assert_eq!(
+        messages[0].encode_unframed_pdu().unwrap(),
+        [0x72, 0x44, 0x41, 0x44, 0, 0, 0, 0]
+    );
 }
 
 fn encoded_server_client_id_confirm_with_minor(version_minor: u16, client_id: u32) -> Vec<u8> {
@@ -215,12 +228,7 @@ fn negotiate_printer_capability(rdpdr: &mut Rdpdr) {
 fn acknowledge_printer(rdpdr: &mut Rdpdr, result_code: NtStatus) {
     let client_id = announce_client_id(rdpdr, 12);
     negotiate_printer_capability(rdpdr);
-    assert!(
-        rdpdr
-            .process(&encoded_server_client_id_confirm(client_id))
-            .unwrap()
-            .is_empty()
-    );
+    assert_empty_device_announce(&rdpdr.process(&encoded_server_client_id_confirm(client_id)).unwrap());
     assert_eq!(
         rdpdr
             .process(&encode_vec(&RdpdrPdu::UserLoggedon).unwrap())
@@ -297,12 +305,7 @@ fn encoded_drive_announce(drive_name: &str) -> Vec<u8> {
     let mut rdpdr = Rdpdr::new(Box::new(NoopRdpdrBackend), "IronRDP".to_owned())
         .with_drives(Some(vec![(42, drive_name.to_owned())]));
     let client_id = announce_client_id(&mut rdpdr, 12);
-    assert!(
-        rdpdr
-            .process(&encoded_server_client_id_confirm(client_id))
-            .unwrap()
-            .is_empty()
-    );
+    assert_empty_device_announce(&rdpdr.process(&encoded_server_client_id_confirm(client_id)).unwrap());
     let responses = rdpdr.process(&encode_vec(&RdpdrPdu::UserLoggedon).unwrap()).unwrap();
     assert_eq!(responses.len(), 1);
     responses[0].encode_unframed_pdu().unwrap()
@@ -421,12 +424,88 @@ fn filesystem_drive_announce_encodes_the_name_as_8_bit_characters_and_a_valid_do
     assert_eq!(&encoded[16..24], b"share \0\0");
 
     let device_data = drive_device_data(&encoded);
-    // oracle: regression #2075 - Windows reads the name in DeviceData as 8-bit characters, null-terminated.
+    // oracle: regression #2075 - Windows reads the name in DeviceData as 8-bit characters, so ASCII goes as its bytes.
     assert_eq!(&device_data[..5], b"share");
-    assert_eq!(device_data.last(), Some(&0));
-    // oracle: mutant the space dropped or replaced, or the character outside ASCII written as UTF-8 or UTF-16
-    // instead of '_'.
-    assert_eq!(device_data, b"share _\0");
+    // oracle: mutant the space dropped, or replaced with '_' as FreeRDP's drive_register_drive_path does.
+    assert_eq!(device_data[5], b' ');
+    // oracle: reference FreeRDP/FreeRDP@bf217a504e54cc719880c228e82353382cd7d4fa:channels/drive/client/drive_main.c -
+    // drive_register_drive_path copies every byte of the UTF-8 name other than : < > " / \ | and space unchanged and
+    // ends DeviceData with a NUL, so U+1F4C1 goes as F0 9F 93 81 (a mutant writes it as UTF-16 or '_').
+    assert_eq!(&device_data[6..], b"\xF0\x9F\x93\x81\0");
+}
+
+#[test]
+fn filesystem_drive_announce_writes_a_name_outside_ascii_as_utf8() {
+    // oracle: reference FreeRDP/FreeRDP@bf217a504e54cc719880c228e82353382cd7d4fa:channels/drive/client/drive_main.c -
+    // drive_register_drive_path copies every byte of the UTF-8 name other than : < > " / \ | and space unchanged into
+    // DeviceData; Windows Server 2025 accepts that drive and lists it as "їжачок on <client>", and refuses the same
+    // name sent as UTF-16 with STATUS_UNSUCCESSFUL.
+    let encoded = encoded_drive_announce("\u{457}\u{436}\u{430}\u{447}\u{43e}\u{43a}"); // "їжачок"
+    // oracle: mutant the name replaced with underscores, which Windows lists as "______", or written as UTF-16.
+    assert_eq!(
+        drive_device_data(&encoded),
+        [
+            0xD1, 0x97, 0xD0, 0xB6, 0xD0, 0xB0, 0xD1, 0x87, 0xD0, 0xBE, 0xD0, 0xBA, 0x00
+        ]
+    );
+    // oracle: spec MS-RDPEFS §2.2.1.3 - PreferredDosName is an 8-byte, null-terminated ASCII field.
+    let preferred_dos_name = &encoded[16..24];
+    assert!(preferred_dos_name.is_ascii());
+    assert!(preferred_dos_name.contains(&0));
+    // oracle: mutant the PreferredDosName fallback for a name with no ASCII prefix changed from "DRIVE".
+    assert_eq!(preferred_dos_name, b"DRIVE\0\0\0");
+}
+
+#[test]
+fn filesystem_drive_announce_replaces_only_the_bytes_a_drive_name_may_not_carry_and_keeps_the_rest() {
+    use proptest::prelude::*;
+
+    proptest!(|(name in any::<String>())| {
+        assert_drive_name_bytes(&name);
+    });
+}
+
+/// Checks, byte by byte, the DeviceData a drive named `name` is announced with.
+///
+/// A function rather than a block in the `proptest!` closure because the macro stringifies its body, and the `§` in
+/// the oracle markers below would then be a non-ASCII literal that `clippy::non_ascii_literal` rejects.
+fn assert_drive_name_bytes(name: &str) {
+    let encoded = encoded_drive_announce(name);
+    let device_data = drive_device_data(&encoded);
+    let (terminator, body) = device_data
+        .split_last()
+        .expect("DeviceData holds at least the NUL terminator");
+    // oracle: spec MS-RDPEFS §2.2.3.1 - the drive name in DeviceData is null-terminated.
+    assert_eq!(*terminator, 0);
+    // oracle: reference FreeRDP/FreeRDP@bf217a504e54cc719880c228e82353382cd7d4fa:channels/drive/client/drive_main.c -
+    // drive_register_drive_path writes one DeviceData byte for each byte of the name (a mutant drops, re-encodes or
+    // adds characters).
+    assert_eq!(body.len(), name.len());
+    for (i, (&sent, &original)) in body.iter().zip(name.as_bytes()).enumerate() {
+        if b"<>\"/\\|".contains(&original) {
+            // oracle: reference FreeRDP/FreeRDP@bf217a504e54cc719880c228e82353382cd7d4fa:channels/drive/client/drive_main.c
+            // - drive_register_drive_path writes '_' in DeviceData for <, >, ", /, \ and |, the characters
+            // MS-RDPEFS §2.2.1.3 forbids in a device name.
+            assert_eq!(sent, b'_', "byte {i} of {name:?}");
+        } else if original == 0 {
+            // oracle: mutant a NUL inside the name kept, which ends DeviceData early for a server reading up to the
+            // first NUL. A FreeRDP drive path is a C string and never holds one, so no reference decides this.
+            assert_eq!(sent, b'_', "byte {i} of {name:?}");
+        } else if original == b':' && i + 1 != name.len() {
+            // oracle: mutant a colon kept before the end of the name, where MS-RDPEFS §2.2.1.3 allows a colon in a
+            // device name only as its last character.
+            assert_eq!(sent, b'_', "byte {i} of {name:?}");
+        } else if original == b' ' || original == b':' {
+            // oracle: mutant a space, or a colon that ends the name, replaced. FreeRDP's drive_register_drive_path
+            // replaces both with '_'; this implementation keeps them, so FreeRDP does not decide these bytes.
+            assert_eq!(sent, original, "byte {i} of {name:?}");
+        } else {
+            // oracle: reference FreeRDP/FreeRDP@bf217a504e54cc719880c228e82353382cd7d4fa:channels/drive/client/drive_main.c
+            // - drive_register_drive_path copies every other byte of the UTF-8 name unchanged, so a character outside
+            // ASCII arrives as its UTF-8 bytes (a mutant drops, re-encodes or replaces it).
+            assert_eq!(sent, original, "byte {i} of {name:?}");
+        }
+    }
 }
 
 #[test]
@@ -437,6 +516,28 @@ fn filesystem_drive_announce_replaces_characters_a_device_name_may_not_contain()
         drive_device_data(&encoded_drive_announce(r#"a<b>c"d/e\f|g:h"#)),
         b"a_b_c_d_e_f_g_h\0"
     );
+}
+
+#[test]
+fn announced_drive_name_replaces_characters_a_device_name_may_not_contain() {
+    // The announce tests above reach this rule only through `new_drive`; this pins the public function that callers
+    // such as the FFI duplicate-name check use directly.
+    // oracle: reference FreeRDP/FreeRDP@dae0390a42ab271fa07a35979dfcd5671f83a949:channels/drive/client/drive_main.c -
+    // drive_register_drive_path writes '_' in DeviceData for <, >, ", /, \, | and :; MS-RDPEFS §2.2.1.3 lists the
+    // first six as invalid in PreferredDosName and allows a colon there only at its end.
+    assert_eq!(
+        DeviceAnnounceHeader::announced_drive_name(r#"a<b>c"d/e\f|g:h"#),
+        "a_b_c_d_e_f_g_h"
+    );
+    // oracle: mutant a NUL kept, which ends DeviceData early.
+    assert_eq!(DeviceAnnounceHeader::announced_drive_name("a\0b"), "a_b");
+}
+
+#[test]
+fn announced_drive_name_keeps_a_trailing_colon() {
+    // oracle: mutant the trailing colon replaced with '_', which Windows shows as `\\tsclient\C_` rather than
+    // `\\tsclient\C`.
+    assert_eq!(DeviceAnnounceHeader::announced_drive_name("C:"), "C:");
 }
 
 #[test]
@@ -463,22 +564,12 @@ fn server_announce_reopens_post_logon_drive_announcements() {
         Rdpdr::new(Box::new(NoopRdpdrBackend), "IronRDP".to_owned()).with_drives(Some(vec![(42, "share".to_owned())]));
 
     let client_id = announce_client_id(&mut rdpdr, 12);
-    assert!(
-        rdpdr
-            .process(&encoded_server_client_id_confirm(client_id))
-            .unwrap()
-            .is_empty()
-    );
+    assert_empty_device_announce(&rdpdr.process(&encoded_server_client_id_confirm(client_id)).unwrap());
     let responses = rdpdr.process(&encode_vec(&RdpdrPdu::UserLoggedon).unwrap()).unwrap();
     assert_eq!(announced_devices(&responses[0]), vec![(42, DeviceType::Filesystem)]);
 
     let client_id = announce_client_id(&mut rdpdr, 12);
-    assert!(
-        rdpdr
-            .process(&encoded_server_client_id_confirm(client_id))
-            .unwrap()
-            .is_empty()
-    );
+    assert_empty_device_announce(&rdpdr.process(&encoded_server_client_id_confirm(client_id)).unwrap());
     let responses = rdpdr.process(&encode_vec(&RdpdrPdu::UserLoggedon).unwrap()).unwrap();
     assert_eq!(announced_devices(&responses[0]), vec![(42, DeviceType::Filesystem)]);
 }
@@ -517,6 +608,36 @@ fn client_announce_reply_uses_minor_version_13() {
     assert_eq!(read_u16(&encoded[6..]), 13);
 }
 
+// oracle: spec MS-RDPEFS §3.1.3 step 4 and §2.2.2.9
+#[test]
+fn client_id_confirm_with_no_devices_sends_an_empty_device_announce() {
+    let mut rdpdr = Rdpdr::new(Box::new(NoopRdpdrBackend), "IronRDP".to_owned());
+    let client_id = announce_client_id(&mut rdpdr, 12);
+    let capability = RdpdrPdu::CoreCapability(CoreCapability {
+        capabilities: vec![CapabilityMessage::new_general(0)],
+        kind: CoreCapabilityKind::ServerCoreCapabilityRequest,
+    });
+    let capabilities = rdpdr.process(&encode_vec(&capability).unwrap()).unwrap();
+    assert_eq!(capabilities.len(), 1);
+    let response: RdpdrPdu = ironrdp_core::decode(&capabilities[0].encode_unframed_pdu().unwrap()).unwrap();
+    assert!(matches!(
+        response,
+        RdpdrPdu::CoreCapability(CoreCapability {
+            kind: CoreCapabilityKind::ClientCoreCapabilityResponse,
+            ..
+        })
+    ));
+
+    let announce = rdpdr.process(&encoded_server_client_id_confirm(client_id)).unwrap();
+    assert_empty_device_announce(&announce);
+    assert!(
+        rdpdr
+            .process(&encode_vec(&RdpdrPdu::UserLoggedon).unwrap())
+            .unwrap()
+            .is_empty()
+    );
+}
+
 #[test]
 fn version_and_id_pdu_decode_client_announce_reply_tags_the_reply_not_the_confirm() {
     let original = VersionAndIdPdu {
@@ -550,12 +671,7 @@ fn printer_device_announce_is_deferred_until_user_loggedon() {
 
     let client_id = announce_client_id(&mut rdpdr, 12);
     negotiate_printer_capability(&mut rdpdr);
-    assert!(
-        rdpdr
-            .process(&encoded_server_client_id_confirm(client_id))
-            .unwrap()
-            .is_empty()
-    );
+    assert_empty_device_announce(&rdpdr.process(&encoded_server_client_id_confirm(client_id)).unwrap());
 
     let responses = rdpdr.process(&encode_vec(&RdpdrPdu::UserLoggedon).unwrap()).unwrap();
     assert_eq!(responses.len(), 1);
@@ -840,12 +956,7 @@ fn printer_is_not_announced_without_server_printer_capability() {
         kind: CoreCapabilityKind::ServerCoreCapabilityRequest,
     });
     rdpdr.process(&encode_vec(&server_capability).unwrap()).unwrap();
-    assert!(
-        rdpdr
-            .process(&encoded_server_client_id_confirm(client_id))
-            .unwrap()
-            .is_empty()
-    );
+    assert_empty_device_announce(&rdpdr.process(&encoded_server_client_id_confirm(client_id)).unwrap());
     assert!(
         rdpdr
             .process(&encode_vec(&RdpdrPdu::UserLoggedon).unwrap())
@@ -1011,12 +1122,7 @@ fn acknowledged_drive() -> Rdpdr {
         Rdpdr::new(Box::new(NoopRdpdrBackend), "IronRDP".to_owned()).with_drives(Some(vec![(42, "share".to_owned())]));
 
     let client_id = announce_client_id(&mut rdpdr, 12);
-    assert!(
-        rdpdr
-            .process(&encoded_server_client_id_confirm(client_id))
-            .unwrap()
-            .is_empty()
-    );
+    assert_empty_device_announce(&rdpdr.process(&encoded_server_client_id_confirm(client_id)).unwrap());
     let responses = rdpdr.process(&encode_vec(&RdpdrPdu::UserLoggedon).unwrap()).unwrap();
     assert_eq!(announced_devices(&responses[0]), vec![(42, DeviceType::Filesystem)]);
     assert!(
@@ -1171,6 +1277,61 @@ fn drive_directory_control_with_unknown_minor_function_is_completed_as_unsuccess
     assert_eq!(encoded.len(), 16); // Header-only DR_DEVICE_IOCOMPLETION
 }
 
+/// Encodes a Device I/O Request header for the acknowledged drive with any MajorFunction value,
+/// including ones `MajorFunction` cannot represent.
+fn encoded_raw_drive_device_io_request(device_id: u32, major_function: u32) -> Vec<u8> {
+    let mut encoded = vec![0x72, 0x44, 0x52, 0x49]; // RDPDR + DEVICE_IOREQUEST
+    encoded.extend_from_slice(&device_id.to_le_bytes()); // DeviceId
+    encoded.extend_from_slice(&1u32.to_le_bytes()); // FileId
+    encoded.extend_from_slice(&0x100u32.to_le_bytes()); // CompletionId
+    encoded.extend_from_slice(&major_function.to_le_bytes()); // MajorFunction
+    encoded.extend_from_slice(&0u32.to_le_bytes()); // MinorFunction
+    encoded
+}
+
+// oracle: regression #2781
+// oracle: spec MS-RDPEFS §3.1.5.2 - a MajorFunction not described by the protocol SHOULD be completed with
+// STATUS_UNSUCCESSFUL.
+#[rstest]
+#[case::shutdown(0x10)]
+#[case::cleanup(0x12)]
+#[case::outside_the_irp_range(0xdead_beef)]
+fn drive_irp_with_unknown_major_function_is_completed_as_unsuccessful(#[case] major_function: u32) {
+    let mut rdpdr = acknowledged_drive();
+    let mut request = encoded_raw_drive_device_io_request(42, major_function);
+    request.extend_from_slice(&[0xAA; 7]); // A body the protocol does not describe
+
+    let encoded = single_drive_completion(&mut rdpdr, &request, NtStatus::UNSUCCESSFUL);
+    assert_eq!(encoded.len(), 16); // Header-only DR_DEVICE_IOCOMPLETION
+
+    // The channel keeps serving the drive.
+    let mut request = encoded_drive_device_io_request(MajorFunction::Close, MinorFunction::from(0));
+    request.extend_from_slice(&[0; 32]); // Padding
+    let error = rdpdr.process(&request).unwrap_err();
+    assert!(
+        error.to_string().contains("noop RDPDR backend"),
+        "expected the backend to receive the close, got: {error}"
+    );
+}
+
+// oracle: spec MS-RDPEFS §3.1.5.2 - a request for a DeviceId that was not announced SHOULD be ignored.
+#[test]
+fn irp_with_unknown_major_function_for_an_unannounced_device_is_ignored() {
+    let mut rdpdr = acknowledged_drive();
+    let request = encoded_raw_drive_device_io_request(7, 0x10);
+
+    assert!(rdpdr.process(&request).unwrap().is_empty());
+}
+
+#[test]
+fn device_io_request_with_unknown_major_function_cut_short_is_still_a_decode_error() {
+    let mut rdpdr = acknowledged_drive();
+    let mut request = encoded_raw_drive_device_io_request(42, 0x10);
+    request.pop();
+
+    assert!(rdpdr.process(&request).is_err());
+}
+
 #[test]
 fn malformed_unsupported_drive_irps_are_still_decode_errors() {
     let mut rdpdr = acknowledged_drive();
@@ -1235,6 +1396,34 @@ fn core_capability_decodes_both_server_and_client_packet_ids() {
     };
     assert_eq!(decoded.kind, CoreCapabilityKind::ClientCoreCapabilityResponse);
     assert_eq!(decoded.capabilities.len(), 1);
+}
+
+// oracle: spec MS-RDPEFS §3.2.5.1.7, §3.2.5.1.8
+#[test]
+fn client_with_drives_and_smartcard_returns_both_capabilities() {
+    let mut rdpdr = Rdpdr::new(Box::new(NoopRdpdrBackend), "IronRDP".to_owned())
+        .with_drives(Some(vec![(1, "Shared".to_owned())]))
+        .with_smartcard(42);
+    announce_client_id(&mut rdpdr, 12);
+    let server_capabilities = RdpdrPdu::CoreCapability(CoreCapability {
+        capabilities: vec![
+            CapabilityMessage::new_general(1),
+            CapabilityMessage::new_drive(),
+            CapabilityMessage::new_smartcard(),
+        ],
+        kind: CoreCapabilityKind::ServerCoreCapabilityRequest,
+    });
+
+    let responses = rdpdr.process(&encode_vec(&server_capabilities).unwrap()).unwrap();
+
+    assert_eq!(responses.len(), 1);
+    let response = responses[0].encode_unframed_pdu().unwrap();
+    let RdpdrPdu::CoreCapability(response) = ironrdp_core::decode::<RdpdrPdu>(&response).unwrap() else {
+        panic!("expected client core capability response");
+    };
+    assert_eq!(response.kind, CoreCapabilityKind::ClientCoreCapabilityResponse);
+    assert!(response.capabilities.contains(&CapabilityMessage::new_drive()));
+    assert!(response.capabilities.contains(&CapabilityMessage::new_smartcard()));
 }
 
 #[test]
@@ -2086,16 +2275,43 @@ fn decode_io_completion_rejects_set_volume_information() {
 
 #[derive(Debug, Default)]
 struct TrackingServerBackend {
+    max_message_size: Option<usize>,
     accepted: Vec<u32>,
+    accepted_types: Vec<DeviceType>,
     rejected_device_ids: Vec<u32>,
+    reject_removal: bool,
     removed: Vec<u32>,
+    reinitialized: Vec<u32>,
     client_name: Option<String>,
+    set_information: Vec<(DeviceIoResponse, u32)>,
+    reads: Vec<(u32, Vec<u8>)>,
     completions: Vec<&'static str>,
+    /// Shared, so the calls a server makes while it is dropped can still be read.
+    channel_events: Arc<Mutex<Vec<ChannelEvent>>>,
+}
+
+/// A device or channel lifecycle call [`TrackingServerBackend`] received, in the order received.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ChannelEvent {
+    Removed(Vec<u32>),
+    Reinitialized(Vec<u32>),
+    Abandoned(Vec<u32>),
+    Closed,
+}
+
+impl TrackingServerBackend {
+    fn record(&self, event: ChannelEvent) {
+        self.channel_events.lock().unwrap().push(event);
+    }
 }
 
 impl_as_any!(TrackingServerBackend);
 
 impl RdpdrServerBackend for TrackingServerBackend {
+    fn max_message_size(&self) -> Option<usize> {
+        self.max_message_size
+    }
+
     fn on_device_announce(&mut self, devices: &[DeviceAnnounceHeader]) -> Vec<(u32, bool)> {
         devices
             .iter()
@@ -2104,6 +2320,7 @@ impl RdpdrServerBackend for TrackingServerBackend {
                 let accepted = !self.rejected_device_ids.contains(&device_id);
                 if accepted {
                     self.accepted.push(device_id);
+                    self.accepted_types.push(device.device_type());
                 }
                 (device_id, accepted)
             })
@@ -2112,6 +2329,30 @@ impl RdpdrServerBackend for TrackingServerBackend {
 
     fn on_device_remove(&mut self, device_ids: &[u32]) {
         self.removed.extend_from_slice(device_ids);
+        self.record(ChannelEvent::Removed(device_ids.to_vec()));
+    }
+
+    fn try_on_device_remove(&mut self, device_ids: &[u32]) -> PduResult<()> {
+        if self.reject_removal {
+            return Err(ironrdp_pdu::pdu_other_err!("device state cannot be safely removed"));
+        }
+        self.on_device_remove(device_ids);
+        Ok(())
+    }
+
+    fn on_reinitialize(&mut self, device_ids: &[u32]) -> PduResult<()> {
+        self.try_on_device_remove(device_ids)?;
+        self.reinitialized.extend_from_slice(device_ids);
+        self.record(ChannelEvent::Reinitialized(device_ids.to_vec()));
+        Ok(())
+    }
+
+    fn on_requests_abandoned(&mut self, completion_ids: &[u32]) {
+        self.record(ChannelEvent::Abandoned(completion_ids.to_vec()));
+    }
+
+    fn close(&mut self) {
+        self.record(ChannelEvent::Closed);
     }
 
     fn on_client_name(&mut self, computer_name: &str) {
@@ -2126,7 +2367,9 @@ impl RdpdrServerBackend for TrackingServerBackend {
         self.completions.push("close");
         Ok(())
     }
-    fn on_read_complete(&mut self, _response: &DeviceReadResponse) -> PduResult<()> {
+    fn on_read_complete(&mut self, response: &DeviceReadResponse) -> PduResult<()> {
+        self.reads
+            .push((response.device_io_reply.completion_id, response.read_data.clone()));
         self.completions.push("read");
         Ok(())
     }
@@ -2146,7 +2389,9 @@ impl RdpdrServerBackend for TrackingServerBackend {
         self.completions.push("query_information");
         Ok(())
     }
-    fn on_set_information_complete(&mut self, _response: &ClientDriveSetInformationResponse) -> PduResult<()> {
+    fn on_set_information_complete(&mut self, response: &ClientDriveSetInformationResponse) -> PduResult<()> {
+        self.set_information
+            .push((response.device_io_reply().clone(), response.length()));
         self.completions.push("set_information");
         Ok(())
     }
@@ -2182,11 +2427,10 @@ impl RdpdrServerBackend for TrackingServerBackend {
     }
 }
 
-/// Drives a fresh [`RdpdrServer`] through the full MS-RDPEFS initialization handshake
-/// (`start()` through `ClientCoreCapabilityResponse`), leaving it in the `Active` state.
+/// Drives a fresh [`RdpdrServer`] through the MS-RDPEFS handshake up to the client capabilities.
 /// Returns the `client_id` the server generated so callers can build further
 /// server-perspective client replies if needed.
-fn handshake_to_active(server: &mut RdpdrServer) -> u32 {
+fn handshake_to_capability_exchange(server: &mut RdpdrServer) -> u32 {
     let started = server.start().unwrap();
     assert_eq!(started.len(), 1);
     let client_id = read_u32(&started[0].encode_unframed_pdu().unwrap()[4..]);
@@ -2207,15 +2451,62 @@ fn handshake_to_active(server: &mut RdpdrServer) -> u32 {
     .unwrap();
     let capability_and_confirm = server.process(&name_request).unwrap();
     assert_eq!(capability_and_confirm.len(), 2);
+    client_id
+}
 
+fn handshake_to_active(server: &mut RdpdrServer) -> u32 {
+    let client_id = handshake_to_capability_exchange(server);
     let capability_response = encode_vec(&RdpdrPdu::CoreCapability(CoreCapability {
         capabilities: vec![CapabilityMessage::new_general(0), CapabilityMessage::new_drive()],
         kind: CoreCapabilityKind::ClientCoreCapabilityResponse,
     }))
     .unwrap();
-    assert!(server.process(&capability_response).unwrap().is_empty());
+    assert_eq!(server.process(&capability_response).unwrap().len(), 1);
 
     client_id
+}
+
+// oracle: spec MS-RDPEFS §3.3.5.1.5 requires User Logged On immediately after supported client capabilities.
+// https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/2ecd5c18-8c8c-4f5d-97ef-794ce19e91ba
+#[test]
+fn server_sends_user_logged_on_after_supported_client_capabilities() {
+    let mut server = RdpdrServer::new(Box::new(NoopRdpdrServerBackend));
+    handshake_to_capability_exchange(&mut server);
+    let response = encode_vec(&RdpdrPdu::CoreCapability(CoreCapability::new_response(vec![
+        CapabilityMessage::new_general(0),
+        CapabilityMessage::new_drive(),
+    ])))
+    .unwrap();
+    let messages = server.process(&response).unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(
+        messages[0].encode_unframed_pdu().unwrap(),
+        [0x72, 0x44, 0x4c, 0x55] // Component = RDPDR_CTYP_CORE; PacketId = PAKID_CORE_USER_LOGGEDON.
+    );
+}
+
+// oracle: spec MS-RDPEFS §3.3.5.1.5 permits User Logged On only when extendedPDU includes 0x00000004.
+// The field layout is MS-RDPEFS 2.2.2.7.1, General Capability Set.
+// https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/06c7cb30-303d-4fa2-b396-806df8ac1501
+#[test]
+fn server_omits_user_logged_on_when_client_does_not_support_it() {
+    let mut server = RdpdrServer::new(Box::new(NoopRdpdrServerBackend));
+    handshake_to_capability_exchange(&mut server);
+    let mut response = encode_vec(&RdpdrPdu::CoreCapability(CoreCapability::new_response(vec![
+        CapabilityMessage::new_general(0),
+    ])))
+    .unwrap();
+    let extended_pdu = 4 /* SharedHeader */
+        + 4 /* NumCapabilities and padding */
+        + 8 /* Header */
+        + 4 /* osType */
+        + 4 /* osVersion */
+        + 2 /* protocolMajorVersion */
+        + 2 /* protocolMinorVersion */
+        + 4 /* ioCode1 */
+        + 4 /* ioCode2 */;
+    response[extended_pdu..extended_pdu + 4 /* extendedPDU */].copy_from_slice(&3u32.to_le_bytes());
+    assert!(server.process(&response).unwrap().is_empty());
 }
 
 /// Extracts the `CompletionId` a `drive_*` method embedded in a sent
@@ -2231,6 +2522,26 @@ fn some_completion(device_id: u32, completion_id: u32) -> DeviceIoResponse {
         completion_id,
         io_status: NtStatus::SUCCESS,
     }
+}
+
+fn announce_drive(server: &mut RdpdrServer, device_id: u32) -> Vec<SvcMessage> {
+    let mut devices = Devices::new();
+    devices.add_drive(device_id, "DL".to_owned());
+    let announce = encode_vec(&RdpdrPdu::ClientDeviceListAnnounce(ClientDeviceListAnnounce {
+        device_list: devices.clone_inner(),
+    }))
+    .unwrap();
+    server.process(&announce).unwrap()
+}
+
+fn duplicate_announce_reply() -> Vec<u8> {
+    encode_vec(&RdpdrPdu::VersionAndIdPdu(VersionAndIdPdu {
+        version_major: 1,
+        version_minor: VERSION_MINOR_RDP51,
+        client_id: 0,
+        kind: VersionAndIdPduKind::ClientAnnounceReply,
+    }))
+    .unwrap()
 }
 
 #[test]
@@ -2278,13 +2589,7 @@ fn duplicate_client_announce_reply_while_active_reinitializes() {
     let stale = server.drive_close(1, 1).unwrap();
     let stale_completion_id = completion_id_of(&stale[0]);
 
-    let duplicate_announce = encode_vec(&RdpdrPdu::VersionAndIdPdu(VersionAndIdPdu {
-        version_major: 1,
-        version_minor: VERSION_MINOR_RDP51,
-        client_id: 0,
-        kind: VersionAndIdPduKind::ClientAnnounceReply,
-    }))
-    .unwrap();
+    let duplicate_announce = duplicate_announce_reply();
     assert!(server.process(&duplicate_announce).unwrap().is_empty());
 
     // Back in AwaitingAnnounce: drive I/O is rejected again until the handshake redoes.
@@ -2321,6 +2626,139 @@ fn duplicate_client_announce_reply_while_active_reinitializes() {
     );
 }
 
+// oracle: mutant keeping the CompletionId of a request whose PDU could not be encoded registered, so that a completion
+// carrying it reaches the backend as if the request had been sent.
+#[test]
+fn a_drive_request_that_cannot_be_encoded_is_not_left_outstanding() {
+    let mut server = RdpdrServer::new(Box::new(TrackingServerBackend::default()));
+    handshake_to_active(&mut server);
+
+    // The id the failed request took is derived below from sequential allocation, so two requests that succeed pin
+    // that the server allocates consecutive CompletionIds.
+    let first = completion_id_of(&server.drive_close(1, 7).unwrap()[0]);
+    let second = completion_id_of(&server.drive_close(1, 7).unwrap()[0]);
+    assert_eq!(second, first.wrapping_add(1));
+
+    // A Set Information request encodes only five classes, and the Standard class isn't one of them.
+    let unencodable = FileInformationClass::Standard(FileStandardInformation {
+        allocation_size: 0,
+        end_of_file: 0,
+        number_of_links: 1,
+        delete_pending: Boolean::False,
+        directory: Boolean::False,
+    });
+    server.drive_set_information(1, 7, unencodable).unwrap_err();
+    // The failed request took the id after the second, and the next request takes the one after that.
+    let failed_completion_id = second.wrapping_add(1);
+    let next = completion_id_of(&server.drive_close(1, 7).unwrap()[0]);
+    assert_eq!(next, failed_completion_id.wrapping_add(1));
+
+    let encodable = FileInformationClass::EndOfFile(FileEndOfFileInformation { end_of_file: 0 });
+    let request = ServerDriveSetInformationRequest {
+        device_io_request: DeviceIoRequest {
+            device_id: 1,
+            file_id: 7,
+            completion_id: failed_completion_id,
+            major_function: MajorFunction::SetInformation,
+            minor_function: MinorFunction::from(0),
+        },
+        set_buffer: encodable,
+    };
+    let completion = encode_vec(&RdpdrPdu::ClientDriveSetInformationResponse(
+        ClientDriveSetInformationResponse::new(&request, NtStatus::SUCCESS).unwrap(),
+    ))
+    .unwrap();
+    assert!(server.process(&completion).unwrap().is_empty());
+    assert!(
+        server
+            .downcast_backend::<TrackingServerBackend>()
+            .unwrap()
+            .completions
+            .is_empty()
+    );
+}
+
+// oracle: mutant ignoring the backend's inbound message size limit on the static channel processor.
+#[test]
+fn server_forwards_backend_max_message_size() {
+    let default_server = RdpdrServer::new(Box::new(NoopRdpdrServerBackend));
+    assert_eq!(default_server.max_message_size(), None);
+
+    let bounded_server = RdpdrServer::new(Box::new(TrackingServerBackend {
+        max_message_size: Some(32),
+        ..Default::default()
+    }));
+    assert_eq!(bounded_server.max_message_size(), Some(32));
+
+    let mut channel = StaticVirtualChannel::new(bounded_server);
+    assert_eq!(channel.start().unwrap().len(), 1);
+
+    let within_limit = StaticVirtualChannel::chunkify(vec![SvcMessage::from(duplicate_announce_reply())]).unwrap();
+    assert!(channel.process(within_limit[0].filled()).unwrap().is_empty());
+
+    let over_limit = StaticVirtualChannel::chunkify(vec![SvcMessage::from(RdpdrPdu::ClientNameRequest(
+        ClientNameRequest::new(
+            "client-name-exceeding-32-bytes".to_owned(),
+            ClientNameRequestUnicodeFlag::Unicode,
+        ),
+    ))])
+    .unwrap();
+    assert!(channel.process(over_limit[0].filled()).is_err());
+}
+
+// oracle: mutant retaining backend devices after the protocol forgets them, or resetting state before decoding the reply.
+#[test]
+fn server_reinitialization_notifies_backend_of_forgotten_devices() {
+    let mut server = RdpdrServer::new(Box::new(TrackingServerBackend::default()));
+    handshake_to_active(&mut server);
+    let accepted = announce_drive(&mut server, 42);
+    assert_eq!(
+        ntstatus_at(&accepted[0].encode_unframed_pdu().unwrap(), 8),
+        NtStatus::SUCCESS
+    );
+
+    let duplicate = duplicate_announce_reply();
+    assert!(server.process(&duplicate[..4 /* SharedHeader */]).is_err());
+    assert!(
+        server
+            .downcast_backend::<TrackingServerBackend>()
+            .unwrap()
+            .removed
+            .is_empty()
+    );
+    assert!(server.drive_close(42, 1).is_ok());
+
+    server.process(&duplicate).unwrap();
+    let backend = server.downcast_backend::<TrackingServerBackend>().unwrap();
+    assert_eq!(backend.accepted_types, [DeviceType::Filesystem]);
+    assert_eq!(backend.removed, [42]);
+    assert_eq!(backend.reinitialized, [42]);
+}
+
+// oracle: mutant accepting a new initialization after the backend rejects device cleanup.
+#[test]
+fn server_reinitialization_propagates_backend_failure() {
+    let mut server = RdpdrServer::new(Box::new(TrackingServerBackend {
+        reject_removal: true,
+        ..Default::default()
+    }));
+    handshake_to_active(&mut server);
+    announce_drive(&mut server, 42);
+    let duplicate = duplicate_announce_reply();
+    assert!(server.process(&duplicate).is_err());
+    assert!(server.drive_close(42, 1).is_ok());
+
+    server
+        .downcast_backend_mut::<TrackingServerBackend>()
+        .unwrap()
+        .reject_removal = false;
+    server.process(&duplicate).unwrap();
+    assert_eq!(
+        server.downcast_backend::<TrackingServerBackend>().unwrap().removed,
+        [42]
+    );
+}
+
 #[test]
 fn device_announce_accepts_and_rejects_per_backend_decision() {
     let mut server = RdpdrServer::new(Box::new(TrackingServerBackend {
@@ -2353,6 +2791,7 @@ fn device_announce_accepts_and_rejects_per_backend_decision() {
 
     let backend = server.downcast_backend::<TrackingServerBackend>().unwrap();
     assert_eq!(backend.accepted, vec![1]);
+    assert_eq!(backend.accepted_types, vec![DeviceType::Smartcard]);
 }
 
 #[test]
@@ -2374,6 +2813,33 @@ fn device_list_remove_notifies_backend() {
     assert_eq!(
         server.downcast_backend::<TrackingServerBackend>().unwrap().removed,
         vec![1]
+    );
+}
+
+// oracle: mutant ignoring a backend failure while removing a device.
+#[test]
+fn device_remove_propagates_backend_failure() {
+    let mut server = RdpdrServer::new(Box::new(TrackingServerBackend {
+        reject_removal: true,
+        ..Default::default()
+    }));
+    handshake_to_active(&mut server);
+    announce_drive(&mut server, 42);
+    let remove = encode_vec(&RdpdrPdu::ClientDeviceListRemove(ClientDeviceListRemove {
+        device_list: vec![42],
+    }))
+    .unwrap();
+    assert!(server.process(&remove).is_err());
+
+    server
+        .downcast_backend_mut::<TrackingServerBackend>()
+        .unwrap()
+        .reject_removal = false;
+    let duplicate = duplicate_announce_reply();
+    server.process(&duplicate).unwrap();
+    assert_eq!(
+        server.downcast_backend::<TrackingServerBackend>().unwrap().removed,
+        [42]
     );
 }
 
@@ -2568,10 +3034,9 @@ fn drive_set_information_completion_round_trips() {
     let response = ClientDriveSetInformationResponse::new(&request, NtStatus::SUCCESS).unwrap();
     let completion = encode_vec(&RdpdrPdu::ClientDriveSetInformationResponse(response)).unwrap();
     server.process(&completion).unwrap();
-    assert_eq!(
-        server.downcast_backend::<TrackingServerBackend>().unwrap().completions,
-        vec!["set_information"]
-    );
+    let backend = server.downcast_backend::<TrackingServerBackend>().unwrap();
+    assert_eq!(backend.completions, vec!["set_information"]);
+    assert_eq!(backend.set_information, vec![(some_completion(1, completion_id), 8)]);
 }
 
 #[test]
@@ -2717,4 +3182,734 @@ fn drive_set_security_completion_round_trips() {
         server.downcast_backend::<TrackingServerBackend>().unwrap().completions,
         vec!["set_security"]
     );
+}
+
+#[rstest]
+#[case::create(
+    RdpdrServerMessage::Create {
+        device_id: 1,
+        path: "\\subdir\\file.txt".to_owned(),
+        desired_access: DesiredAccess::FILE_READ_DATA_OR_FILE_LIST_DIRECTORY,
+        create_disposition: CreateDisposition::FILE_OPEN,
+        create_options: CreateOptions::empty(),
+    },
+    |server: &mut RdpdrServer| server.drive_create(
+        1,
+        "\\subdir\\file.txt",
+        DesiredAccess::FILE_READ_DATA_OR_FILE_LIST_DIRECTORY,
+        CreateDisposition::FILE_OPEN,
+        CreateOptions::empty(),
+    ),
+)]
+#[case::read(
+    RdpdrServerMessage::Read { device_id: 2, file_id: 7, length: 4096, offset: 512 },
+    |server: &mut RdpdrServer| server.drive_read(2, 7, 4096, 512),
+)]
+#[case::write(
+    RdpdrServerMessage::Write { device_id: 3, file_id: 8, data: vec![1, 2, 3], offset: 64 },
+    |server: &mut RdpdrServer| server.drive_write(3, 8, vec![1, 2, 3], 64),
+)]
+#[case::close(
+    RdpdrServerMessage::Close { device_id: 4, file_id: 9 },
+    |server: &mut RdpdrServer| server.drive_close(4, 9),
+)]
+#[case::flush_buffers(
+    RdpdrServerMessage::FlushBuffers { device_id: 5, file_id: 10 },
+    |server: &mut RdpdrServer| server.drive_flush_buffers(5, 10),
+)]
+#[case::query_information(
+    RdpdrServerMessage::QueryInformation {
+        device_id: 6,
+        file_id: 11,
+        info_class: FileInformationClassLevel::FILE_BASIC_INFORMATION,
+    },
+    |server: &mut RdpdrServer| server.drive_query_information(6, 11, FileInformationClassLevel::FILE_BASIC_INFORMATION),
+)]
+#[case::set_information(
+    RdpdrServerMessage::SetInformation {
+        device_id: 7,
+        file_id: 12,
+        set_buffer: FileInformationClass::EndOfFile(FileEndOfFileInformation { end_of_file: 99 }),
+    },
+    |server: &mut RdpdrServer| server.drive_set_information(
+        7,
+        12,
+        FileInformationClass::EndOfFile(FileEndOfFileInformation { end_of_file: 99 }),
+    ),
+)]
+#[case::query_directory(
+    RdpdrServerMessage::QueryDirectory {
+        device_id: 8,
+        file_id: 13,
+        info_class: FileInformationClassLevel::FILE_BOTH_DIRECTORY_INFORMATION,
+        path: "*".to_owned(),
+        initial_query: true,
+    },
+    |server: &mut RdpdrServer| server.drive_query_directory(
+        8,
+        13,
+        FileInformationClassLevel::FILE_BOTH_DIRECTORY_INFORMATION,
+        "*",
+        true,
+    ),
+)]
+#[case::notify_change_directory(
+    RdpdrServerMessage::NotifyChangeDirectory { device_id: 9, file_id: 14, watch_tree: true, completion_filter: 0x1 },
+    |server: &mut RdpdrServer| server.drive_notify_change_directory(9, 14, true, 0x1),
+)]
+#[case::query_volume_information(
+    RdpdrServerMessage::QueryVolumeInformation {
+        device_id: 10,
+        file_id: 15,
+        fs_info_class: FileSystemInformationClassLevel::FILE_FS_SIZE_INFORMATION,
+    },
+    |server: &mut RdpdrServer| server.drive_query_volume_information(
+        10,
+        15,
+        FileSystemInformationClassLevel::FILE_FS_SIZE_INFORMATION,
+    ),
+)]
+#[case::lock_control(
+    RdpdrServerMessage::LockControl {
+        device_id: 11,
+        file_id: 16,
+        operation: LockOperation::Exclusive,
+        wait: true,
+        locks: vec![RdpLockInfo { length: 10, offset: 20 }],
+    },
+    |server: &mut RdpdrServer| server.drive_lock_control(
+        11,
+        16,
+        LockOperation::Exclusive,
+        true,
+        vec![RdpLockInfo { length: 10, offset: 20 }],
+    ),
+)]
+#[case::query_security(
+    RdpdrServerMessage::QuerySecurity { device_id: 12, file_id: 17, security_information: SecurityInformation::OWNER },
+    |server: &mut RdpdrServer| server.drive_query_security(12, 17, SecurityInformation::OWNER),
+)]
+#[case::set_security(
+    RdpdrServerMessage::SetSecurity {
+        device_id: 13,
+        file_id: 18,
+        security_information: SecurityInformation::DACL,
+        security_descriptor: vec![0x01, 0x02],
+    },
+    |server: &mut RdpdrServer| server.drive_set_security(13, 18, SecurityInformation::DACL, vec![0x01, 0x02]),
+)]
+#[case::device_control(
+    RdpdrServerMessage::DeviceControl {
+        device_id: 14,
+        file_id: 19,
+        io_control_code: 0x1234,
+        input_buffer: vec![4, 5, 6],
+        output_buffer_length: 32,
+    },
+    |server: &mut RdpdrServer| server.drive_device_control(14, 19, 0x1234, vec![4, 5, 6], 32),
+)]
+fn drive_request_sends_the_named_request_and_reports_its_completion_id(
+    #[case] message: RdpdrServerMessage,
+    #[case] named_method: fn(&mut RdpdrServer) -> PduResult<Vec<SvcMessage>>,
+) {
+    let mut by_message = RdpdrServer::new(Box::new(NoopRdpdrServerBackend));
+    handshake_to_active(&mut by_message);
+    let mut by_method = RdpdrServer::new(Box::new(NoopRdpdrServerBackend));
+    handshake_to_active(&mut by_method);
+
+    // An earlier request on each server, so that the one under test has a CompletionId to follow.
+    let earlier = by_message
+        .drive_request(RdpdrServerMessage::Close {
+            device_id: 1,
+            file_id: 1,
+        })
+        .unwrap();
+    by_method.drive_close(1, 1).unwrap();
+
+    let on_wire = request_on_the_wire(&message, earlier.completion_id.wrapping_add(1));
+    let input_buffer = match &message {
+        RdpdrServerMessage::DeviceControl { input_buffer, .. } => input_buffer.clone(),
+        _ => Vec::new(),
+    };
+    let request = by_message.drive_request(message).unwrap();
+    let expected = named_method(&mut by_method).unwrap();
+
+    // oracle: spec MS-RDPEFS §2.2.1.4 - the request opens with RDPDR_CTYP_CORE and PAKID_CORE_DEVICE_IOREQUEST.
+    let bytes = request.messages[0].encode_unframed_pdu().unwrap();
+    assert_eq!(bytes[..4], [0x72, 0x44, 0x52, 0x49]);
+
+    // oracle: spec MS-RDPEFS §2.2.1.4 and §2.2.3.3 for the layout, and the drive_* documentation for the values the
+    // message doesn't carry.
+    let mut src = ReadCursor::new(&bytes[4..]);
+    let header = DeviceIoRequest::decode(&mut src).unwrap();
+    let decoded = ServerDriveIoRequest::decode(header, &mut src).unwrap();
+    assert_eq!(decoded, on_wire);
+    // The decoder leaves a device control request's InputBuffer, which ends the request, unread.
+    // Every other case gives an empty one.
+    assert!(bytes.ends_with(&input_buffer));
+
+    // oracle: mutant a drive_* method registering more than one request, which would skip a CompletionId.
+    assert_eq!(request.completion_id, earlier.completion_id.wrapping_add(1));
+    assert_eq!(request.messages.len(), 1);
+
+    // oracle: mutant an arm of drive_request calling another drive_* method, or passing its arguments in another order.
+    assert_eq!(
+        request
+            .messages
+            .iter()
+            .map(|message| message.encode_unframed_pdu().unwrap())
+            .collect::<Vec<_>>(),
+        expected
+            .iter()
+            .map(|message| message.encode_unframed_pdu().unwrap())
+            .collect::<Vec<_>>()
+    );
+    // oracle: spec MS-RDPEFS §2.2.1.4 - CompletionId follows the 4-byte Header, DeviceId and FileId in
+    // DR_DEVICE_IOREQUEST.
+    assert_eq!(request.completion_id, completion_id_of(&request.messages[0]));
+}
+
+/// The request a client should read for `message`, with the values MS-RDPEFS and the `drive_*` documentation fix for
+/// the fields the message doesn't carry.
+fn request_on_the_wire(message: &RdpdrServerMessage, completion_id: u32) -> ServerDriveIoRequest {
+    let header = |device_id, file_id, major_function, minor_function| DeviceIoRequest {
+        device_id,
+        file_id,
+        completion_id,
+        major_function,
+        minor_function,
+    };
+    // MinorFunction is meaningful only for IRP_MJ_DIRECTORY_CONTROL.
+    let none = MinorFunction::from(0);
+
+    match message {
+        RdpdrServerMessage::Create {
+            device_id,
+            path,
+            desired_access,
+            create_disposition,
+            create_options,
+        } => ServerDriveIoRequest::ServerCreateDriveRequest(DeviceCreateRequest {
+            device_io_request: header(*device_id, 0, MajorFunction::Create, none),
+            desired_access: desired_access.clone(),
+            allocation_size: 0,
+            file_attributes: FileAttributes::empty(),
+            shared_access: SharedAccess::all(),
+            create_disposition: *create_disposition,
+            create_options: create_options.clone(),
+            path: path.clone(),
+        }),
+        RdpdrServerMessage::Read {
+            device_id,
+            file_id,
+            length,
+            offset,
+        } => ServerDriveIoRequest::DeviceReadRequest(DeviceReadRequest {
+            device_io_request: header(*device_id, *file_id, MajorFunction::Read, none),
+            length: *length,
+            offset: *offset,
+        }),
+        RdpdrServerMessage::Write {
+            device_id,
+            file_id,
+            data,
+            offset,
+        } => ServerDriveIoRequest::DeviceWriteRequest(DeviceWriteRequest {
+            device_io_request: header(*device_id, *file_id, MajorFunction::Write, none),
+            offset: *offset,
+            write_data: data.clone(),
+        }),
+        RdpdrServerMessage::Close { device_id, file_id } => {
+            ServerDriveIoRequest::DeviceCloseRequest(DeviceCloseRequest {
+                device_io_request: header(*device_id, *file_id, MajorFunction::Close, none),
+            })
+        }
+        RdpdrServerMessage::FlushBuffers { device_id, file_id } => {
+            ServerDriveIoRequest::DeviceFlushBuffersRequest(DeviceFlushBuffersRequest {
+                device_io_request: header(*device_id, *file_id, MajorFunction::FlushBuffers, none),
+            })
+        }
+        RdpdrServerMessage::QueryInformation {
+            device_id,
+            file_id,
+            info_class,
+        } => ServerDriveIoRequest::ServerDriveQueryInformationRequest(ServerDriveQueryInformationRequest {
+            device_io_request: header(*device_id, *file_id, MajorFunction::QueryInformation, none),
+            file_info_class_lvl: info_class.clone(),
+        }),
+        RdpdrServerMessage::SetInformation {
+            device_id,
+            file_id,
+            set_buffer,
+        } => ServerDriveIoRequest::ServerDriveSetInformationRequest(ServerDriveSetInformationRequest {
+            device_io_request: header(*device_id, *file_id, MajorFunction::SetInformation, none),
+            set_buffer: set_buffer.clone(),
+        }),
+        RdpdrServerMessage::QueryDirectory {
+            device_id,
+            file_id,
+            info_class,
+            path,
+            initial_query,
+        } => ServerDriveIoRequest::ServerDriveQueryDirectoryRequest(ServerDriveQueryDirectoryRequest {
+            device_io_request: header(
+                *device_id,
+                *file_id,
+                MajorFunction::DirectoryControl,
+                MinorFunction::IRP_MN_QUERY_DIRECTORY,
+            ),
+            file_info_class_lvl: info_class.clone(),
+            initial_query: u8::from(*initial_query),
+            path: path.clone(),
+        }),
+        RdpdrServerMessage::NotifyChangeDirectory {
+            device_id,
+            file_id,
+            watch_tree,
+            completion_filter,
+        } => ServerDriveIoRequest::ServerDriveNotifyChangeDirectoryRequest(ServerDriveNotifyChangeDirectoryRequest {
+            device_io_request: header(
+                *device_id,
+                *file_id,
+                MajorFunction::DirectoryControl,
+                MinorFunction::IRP_MN_NOTIFY_CHANGE_DIRECTORY,
+            ),
+            watch_tree: u8::from(*watch_tree),
+            completion_filter: *completion_filter,
+        }),
+        RdpdrServerMessage::QueryVolumeInformation {
+            device_id,
+            file_id,
+            fs_info_class,
+        } => ServerDriveIoRequest::ServerDriveQueryVolumeInformationRequest(ServerDriveQueryVolumeInformationRequest {
+            device_io_request: header(*device_id, *file_id, MajorFunction::QueryVolumeInformation, none),
+            fs_info_class_lvl: fs_info_class.clone(),
+        }),
+        RdpdrServerMessage::LockControl {
+            device_id,
+            file_id,
+            operation,
+            wait,
+            locks,
+        } => ServerDriveIoRequest::ServerDriveLockControlRequest(ServerDriveLockControlRequest {
+            device_io_request: header(*device_id, *file_id, MajorFunction::LockControl, none),
+            operation: *operation,
+            wait: *wait,
+            locks: locks.clone(),
+        }),
+        RdpdrServerMessage::QuerySecurity {
+            device_id,
+            file_id,
+            security_information,
+        } => ServerDriveIoRequest::ServerDriveQuerySecurityRequest(ServerDriveQuerySecurityRequest {
+            device_io_request: header(*device_id, *file_id, MajorFunction::QuerySecurity, none),
+            security_information: *security_information,
+        }),
+        RdpdrServerMessage::SetSecurity {
+            device_id,
+            file_id,
+            security_information,
+            security_descriptor,
+        } => ServerDriveIoRequest::ServerDriveSetSecurityRequest(ServerDriveSetSecurityRequest {
+            device_io_request: header(*device_id, *file_id, MajorFunction::SetSecurity, none),
+            security_information: *security_information,
+            security_descriptor: security_descriptor.clone(),
+        }),
+        RdpdrServerMessage::DeviceControl {
+            device_id,
+            file_id,
+            io_control_code,
+            input_buffer,
+            output_buffer_length,
+        } => ServerDriveIoRequest::DeviceControlRequest(DeviceControlRequest {
+            header: header(*device_id, *file_id, MajorFunction::DeviceControl, none),
+            output_buffer_length: *output_buffer_length,
+            input_buffer_length: u32::try_from(input_buffer.len()).unwrap(),
+            io_control_code: AnyIoCtlCode(*io_control_code),
+        }),
+    }
+}
+
+// oracle: spec MS-RDPEFS §2.2.1.4 - CompletionId is "a unique ID for each request", valid until its Device I/O Response
+// is received.
+// oracle: spec MS-RDPEFS §2.2.1.5 - a response's CompletionId "MUST match the CompletionId field in the
+// DR_DEVICE_IOREQUEST header for the corresponding request".
+#[test]
+fn drive_request_completion_ids_tell_outstanding_requests_apart() {
+    let mut server = RdpdrServer::new(Box::new(TrackingServerBackend::default()));
+    handshake_to_active(&mut server);
+
+    let read_at = |server: &mut RdpdrServer, offset| {
+        server
+            .drive_request(RdpdrServerMessage::Read {
+                device_id: 1,
+                file_id: 7,
+                length: 4,
+                offset,
+            })
+            .unwrap()
+    };
+    let first = read_at(&mut server, 0);
+    // A request sent through a `drive_*` method takes a CompletionId out of the same sequence.
+    server.drive_close(1, 9).unwrap();
+    let second = read_at(&mut server, 4);
+    let third = read_at(&mut server, 8);
+
+    assert_ne!(first.completion_id, second.completion_id);
+    assert_ne!(first.completion_id, third.completion_id);
+    assert_ne!(second.completion_id, third.completion_id);
+
+    // The client answers in another order than the requests were sent, echoing the CompletionId each request carried on
+    // the wire.
+    for (request, data) in [(&third, b"cccc"), (&first, b"aaaa"), (&second, b"bbbb")] {
+        let completion = encode_vec(&RdpdrPdu::DeviceReadResponse(DeviceReadResponse {
+            device_io_reply: some_completion(1, completion_id_of(&request.messages[0])),
+            read_data: data.to_vec(),
+        }))
+        .unwrap();
+        server.process(&completion).unwrap();
+    }
+
+    assert_eq!(
+        server.downcast_backend::<TrackingServerBackend>().unwrap().reads,
+        vec![
+            (third.completion_id, b"cccc".to_vec()),
+            (first.completion_id, b"aaaa".to_vec()),
+            (second.completion_id, b"bbbb".to_vec()),
+        ]
+    );
+}
+
+fn read_on(server: &mut RdpdrServer, device_id: u32) -> u32 {
+    completion_id_of(&server.drive_read(device_id, 7, 4, 0).unwrap()[0])
+}
+
+fn read_completion(device_id: u32, completion_id: u32, data: &[u8]) -> Vec<u8> {
+    encode_vec(&RdpdrPdu::DeviceReadResponse(DeviceReadResponse {
+        device_io_reply: some_completion(device_id, completion_id),
+        read_data: data.to_vec(),
+    }))
+    .unwrap()
+}
+
+/// An active server over `backend`, and the lifecycle calls that backend receives, readable after the drop.
+fn active_server(backend: TrackingServerBackend) -> (RdpdrServer, Arc<Mutex<Vec<ChannelEvent>>>) {
+    let channel_events = Arc::clone(&backend.channel_events);
+    let mut server = RdpdrServer::new(Box::new(backend));
+    handshake_to_active(&mut server);
+    (server, channel_events)
+}
+
+fn tracking_server() -> (RdpdrServer, Arc<Mutex<Vec<ChannelEvent>>>) {
+    active_server(TrackingServerBackend::default())
+}
+
+// oracle: spec MS-RDPEFS §3.1.5.1 - "The CompletionId and DeviceId in the response MUST match the CompletionId and
+// DeviceId of the request."
+#[test]
+fn a_completion_naming_another_device_does_not_answer_the_request() {
+    let mut server = RdpdrServer::new(Box::new(TrackingServerBackend::default()));
+    handshake_to_active(&mut server);
+    // Both devices are announced, so each id in the completion is valid and only their pairing is wrong.
+    announce_drive(&mut server, 1);
+    announce_drive(&mut server, 2);
+    let completion_id = read_on(&mut server, 1);
+
+    server.process(&read_completion(2, completion_id, b"two")).unwrap();
+    assert!(
+        server
+            .downcast_backend::<TrackingServerBackend>()
+            .unwrap()
+            .reads
+            .is_empty()
+    );
+
+    // The request is still outstanding, so its own device's completion answers it.
+    server.process(&read_completion(1, completion_id, b"one")).unwrap();
+    assert_eq!(
+        server.downcast_backend::<TrackingServerBackend>().unwrap().reads,
+        [(completion_id, b"one".to_vec())]
+    );
+}
+
+// oracle: spec MS-RDPEFS §3.2.5.2.2 - after the client removes a device, "Any requests to that device after sending
+// this message MUST be considered invalid and the request will be discarded".
+// oracle: spec MS-RDPEFS §3.3.5.2.2 - the server removes the device's file system driver, so nothing is left to use a
+// completion of a request outstanding on it.
+// oracle: spec MS-RDPEFS §3.1.5.1 - "In case of sudden termination of the underlying transport, all outstanding
+// requests against the file system drivers are completed on both sides."
+// oracle: mutant reporting a removed device's requests before its removal, again at drop, or after close.
+#[test]
+fn removing_a_device_reports_its_outstanding_requests_abandoned() {
+    let (mut server, channel_events) = tracking_server();
+    announce_drive(&mut server, 1);
+    announce_drive(&mut server, 2);
+    let read = read_on(&mut server, 1);
+    let other_device = read_on(&mut server, 2);
+    let close = completion_id_of(&server.drive_close(1, 7).unwrap()[0]);
+
+    let remove = encode_vec(&RdpdrPdu::ClientDeviceListRemove(ClientDeviceListRemove {
+        device_list: vec![1],
+    }))
+    .unwrap();
+    server.process(&remove).unwrap();
+    // The device that stays still has its requests answered.
+    server.process(&read_completion(2, other_device, b"two")).unwrap();
+    assert_eq!(
+        server.downcast_backend::<TrackingServerBackend>().unwrap().reads,
+        [(other_device, b"two".to_vec())]
+    );
+    let left_at_drop = read_on(&mut server, 2);
+    drop(server);
+
+    let mut abandoned_by_removal = vec![read, close];
+    abandoned_by_removal.sort_unstable();
+    let channel_events = channel_events.lock().unwrap().clone();
+    assert_eq!(
+        channel_events,
+        [
+            ChannelEvent::Removed(vec![1]),
+            ChannelEvent::Abandoned(abandoned_by_removal),
+            ChannelEvent::Abandoned(vec![left_at_drop]),
+            ChannelEvent::Closed,
+        ]
+    );
+}
+
+// oracle: spec MS-RDPEFS §3.2.5.2.2 - after the client removes a device, "Any requests to that device after sending
+// this message MUST be considered invalid and the request will be discarded".
+// oracle: spec MS-RDPEFS §3.3.5.2.2 - the server removes the device's file system driver, so nothing is left to use a
+// completion of a request outstanding on it.
+// oracle: mutant dispatching the completion of a request that its device's removal abandoned, or reporting that request
+// again afterwards.
+#[test]
+fn a_completion_arriving_after_its_request_was_abandoned_is_ignored() {
+    let (mut server, channel_events) = tracking_server();
+    announce_drive(&mut server, 1);
+    let read = read_on(&mut server, 1);
+    let remove = encode_vec(&RdpdrPdu::ClientDeviceListRemove(ClientDeviceListRemove {
+        device_list: vec![1],
+    }))
+    .unwrap();
+    server.process(&remove).unwrap();
+
+    server.process(&read_completion(1, read, b"late")).unwrap();
+    assert!(
+        server
+            .downcast_backend::<TrackingServerBackend>()
+            .unwrap()
+            .reads
+            .is_empty()
+    );
+    drop(server);
+
+    let channel_events = channel_events.lock().unwrap().clone();
+    assert_eq!(
+        channel_events,
+        [
+            ChannelEvent::Removed(vec![1]),
+            ChannelEvent::Abandoned(vec![read]),
+            ChannelEvent::Closed,
+        ]
+    );
+}
+
+/// An active server whose backend refuses to release devices.
+fn refusing_server() -> (RdpdrServer, Arc<Mutex<Vec<ChannelEvent>>>) {
+    active_server(TrackingServerBackend {
+        reject_removal: true,
+        ..Default::default()
+    })
+}
+
+// oracle: spec MS-RDPEFS §3.1.5.1 - "In case of sudden termination of the underlying transport, all outstanding
+// requests against the file system drivers are completed on both sides."
+// oracle: mutant reporting a removed device's requests although the backend refused the removal.
+#[test]
+fn a_refused_removal_leaves_its_requests_for_the_drop() {
+    let (mut server, channel_events) = refusing_server();
+    announce_drive(&mut server, 1);
+    let read = read_on(&mut server, 1);
+
+    let remove = encode_vec(&RdpdrPdu::ClientDeviceListRemove(ClientDeviceListRemove {
+        device_list: vec![1],
+    }))
+    .unwrap();
+    assert!(server.process(&remove).is_err());
+    let before_drop = channel_events.lock().unwrap().clone();
+    assert!(before_drop.is_empty());
+    drop(server);
+
+    let channel_events = channel_events.lock().unwrap().clone();
+    assert_eq!(
+        channel_events,
+        [ChannelEvent::Abandoned(vec![read]), ChannelEvent::Closed]
+    );
+}
+
+// oracle: spec MS-RDPEFS §3.1.5.1 - "In case of sudden termination of the underlying transport, all outstanding
+// requests against the file system drivers are completed on both sides."
+// oracle: mutant reporting the outstanding requests although the backend refused the restart.
+#[test]
+fn a_refused_restart_leaves_its_requests_for_the_drop() {
+    let (mut server, channel_events) = refusing_server();
+    announce_drive(&mut server, 1);
+    let read = read_on(&mut server, 1);
+
+    assert!(server.process(&duplicate_announce_reply()).is_err());
+    let before_drop = channel_events.lock().unwrap().clone();
+    assert!(before_drop.is_empty());
+    drop(server);
+
+    let channel_events = channel_events.lock().unwrap().clone();
+    assert_eq!(
+        channel_events,
+        [ChannelEvent::Abandoned(vec![read]), ChannelEvent::Closed]
+    );
+}
+
+// oracle: mutant reporting abandoned requests in another order than ascending CompletionId.
+#[test]
+fn abandoned_requests_are_reported_in_ascending_order() {
+    let (mut server, channel_events) = tracking_server();
+    for device_id in 1..=3 {
+        announce_drive(&mut server, device_id);
+    }
+    let sent = (0..24u32)
+        .map(|index| {
+            let device_id = index % 3 + 1;
+            (device_id, read_on(&mut server, device_id))
+        })
+        .collect::<Vec<_>>();
+    let ascending_on = |devices: &[u32]| {
+        let mut completion_ids = sent
+            .iter()
+            .filter(|(device_id, _)| devices.contains(device_id))
+            .map(|(_, completion_id)| *completion_id)
+            .collect::<Vec<_>>();
+        completion_ids.sort_unstable();
+        completion_ids
+    };
+
+    // One removal names two devices, the later one first.
+    let remove = encode_vec(&RdpdrPdu::ClientDeviceListRemove(ClientDeviceListRemove {
+        device_list: vec![2, 1],
+    }))
+    .unwrap();
+    server.process(&remove).unwrap();
+    drop(server);
+
+    let channel_events = channel_events.lock().unwrap().clone();
+    assert_eq!(
+        channel_events,
+        [
+            ChannelEvent::Removed(vec![2, 1]),
+            ChannelEvent::Abandoned(ascending_on(&[1, 2])),
+            ChannelEvent::Abandoned(ascending_on(&[3])),
+            ChannelEvent::Closed,
+        ]
+    );
+}
+
+// oracle: mutant reporting an empty set of requests on a removal or at drop.
+#[test]
+fn nothing_outstanding_means_nothing_is_reported_abandoned() {
+    let (mut server, channel_events) = tracking_server();
+    announce_drive(&mut server, 1);
+    let remove = encode_vec(&RdpdrPdu::ClientDeviceListRemove(ClientDeviceListRemove {
+        device_list: vec![1],
+    }))
+    .unwrap();
+    server.process(&remove).unwrap();
+    drop(server);
+
+    let channel_events = channel_events.lock().unwrap().clone();
+    assert_eq!(channel_events, [ChannelEvent::Removed(vec![1]), ChannelEvent::Closed]);
+}
+
+// oracle: mutant restarting the initialization sequence without telling the backend of the requests it discards.
+#[test]
+fn a_restarted_initialization_reports_every_outstanding_request_abandoned() {
+    let (mut server, channel_events) = tracking_server();
+    announce_drive(&mut server, 1);
+    let mut outstanding = vec![read_on(&mut server, 1), read_on(&mut server, 1)];
+    outstanding.sort_unstable();
+
+    server.process(&duplicate_announce_reply()).unwrap();
+    drop(server);
+
+    let channel_events = channel_events.lock().unwrap().clone();
+    assert_eq!(
+        channel_events,
+        [
+            ChannelEvent::Removed(vec![1]),
+            ChannelEvent::Reinitialized(vec![1]),
+            ChannelEvent::Abandoned(outstanding),
+            ChannelEvent::Closed,
+        ]
+    );
+}
+
+// oracle: mutant dropping a request whose completion fails to decode without reporting it, or reporting it twice.
+#[test]
+fn a_completion_that_fails_to_decode_reports_its_request_abandoned() {
+    let (mut server, channel_events) = tracking_server();
+    let completion_id = read_on(&mut server, 1);
+    // The completion's Length now exceeds the data that follows it.
+    let mut completion = read_completion(1, completion_id, b"four");
+    completion.pop();
+
+    assert!(server.process(&completion).is_err());
+    drop(server);
+
+    let channel_events = channel_events.lock().unwrap().clone();
+    assert_eq!(
+        channel_events,
+        [ChannelEvent::Abandoned(vec![completion_id]), ChannelEvent::Closed]
+    );
+}
+
+// oracle: spec MS-RDPEFS §3.1.5.1 - "In case of sudden termination of the underlying transport, all outstanding
+// requests against the file system drivers are completed on both sides."
+// oracle: mutant reporting an answered request, or reporting after close.
+#[test]
+fn dropping_the_server_reports_outstanding_requests_abandoned_and_closes_the_backend() {
+    let (mut server, channel_events) = tracking_server();
+    let answered = read_on(&mut server, 1);
+    let outstanding = read_on(&mut server, 1);
+    server.process(&read_completion(1, answered, b"one")).unwrap();
+
+    drop(server);
+
+    let channel_events = channel_events.lock().unwrap().clone();
+    assert_eq!(
+        channel_events,
+        [ChannelEvent::Abandoned(vec![outstanding]), ChannelEvent::Closed]
+    );
+}
+
+// oracle: mutant skipping the close of a channel that never started, or reporting an empty set of requests.
+#[test]
+fn dropping_a_server_that_never_started_only_closes_the_backend() {
+    let backend = TrackingServerBackend::default();
+    let channel_events = Arc::clone(&backend.channel_events);
+
+    drop(RdpdrServer::new(Box::new(backend)));
+
+    assert_eq!(*channel_events.lock().unwrap(), [ChannelEvent::Closed]);
+}
+
+// oracle: mutant calling the backend while a panic unwinds, where a second panic in a callback aborts the process.
+#[test]
+fn dropping_the_server_while_a_panic_unwinds_leaves_the_backend_alone() {
+    let (mut server, channel_events) = tracking_server();
+    read_on(&mut server, 1);
+
+    let unwound = std::panic::catch_unwind(AssertUnwindSafe(move || {
+        let _server = server;
+        panic!("the connection task panics");
+    }));
+
+    assert!(unwound.is_err());
+    assert!(channel_events.lock().unwrap().is_empty());
 }

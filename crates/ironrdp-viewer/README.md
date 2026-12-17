@@ -44,7 +44,10 @@ With `--printer` or `--printer-all`, `--printer-queue` entries only override dri
 `--printer-default <queue>` picks the remote default printer; otherwise it is the local default queue.
 Jobs are sent to the local queue as `RAW` data, so the remote host needs a printer driver with the announced name, which is the local queue's driver unless `--printer-queue` overrides it.
 Printing preferences changed on the server are saved per server under `%APPDATA%\ironrdp-agent\printer-cache` (or `IRONRDP_AGENT_PRINTER_CACHE`) and restored on the next connection.
-Easy Print/XPS is not supported.
+Add `--easy-print` to print with Easy Print instead: the server prints XPS through its Easy Print driver, which needs no matching driver on the server and takes print tickets, capabilities and properties dialogs from the local driver, and the jobs reach the local queue as XPS documents.
+
+On Windows, pass `--twain` to redirect a TWAIN scanner through the 64-bit TWAIN data source manager (`TWAINDSM.dll`), and `--twain-scanner <product>` to pick one other than the default source.
+Scanners with only 32-bit TWAIN drivers are not reachable.
 
 On Windows, pass `--serial COM3` or `--parallel LPT1` (repeatable, or `all`) to redirect local serial and parallel ports; `redirectcomports:i:1` in a `.rdp` file redirects all of them.
 The ports present when the session connects are announced under their local names, such as `COM3`, which Windows servers use for the port inside the session.
@@ -52,6 +55,14 @@ A redirected port is held open locally only while a remote application has it op
 
 On Windows, pass `--camera <NAME>` (repeatable; `*` for every camera) to redirect local cameras, or set `camerastoredirect` in a `.rdp` file.
 Raw camera frames are encoded to H.264 unless `--camera-raw` is passed.
+
+Build with `--features teams` and pass `--teams <CHANNELS>` (comma-separated `webrtc`, `webview`, `slimcore`) to offer the Microsoft Teams media optimization channels, which are off by default; Windows App has no `.rdp` property for them.
+With `--rpc`, the connect properties select them instead, as `ironrdp_teams:s:<CHANNELS>`, and the call video is drawn into the frames the RPC daemon serves.
+With `webrtc`, calls run on this endpoint and remote video is decoded with the H.264 decoder.
+Each video element is drawn where the session's geometry tracking channel places it, clipped to the parts the session shows, with the element's object fit and mirroring.
+Until the session places it, the desktop window shows the element as a 16:9 tile, a quarter of the session width, stacked up from the bottom-right corner in the order the session created them.
+In RemoteApp windows, an element is drawn only once the session places it, in the window holding most of it and clipped to that window.
+`webview` hosts the call remoting page in a hidden WebView2 (Windows only), and `slimcore` answers the SlimCore handshake by declining to load SlimCore.
 
 Audio plays on the system default output device, followed when it changes; `--audio-output-device` selects another one by ID or name (`--list-audio-devices` shows the choices).
 `--microphone` redirects the default input device, or the one `--audio-input-device` selects.
@@ -74,9 +85,14 @@ The gateway transport is WebSocket by default, and `--gw-rpc` selects RPC over H
 `--gw-rpc-engine` picks its implementation: `tsgu-rpc` (the default) mirrors FreeRDP's requests, and `mstsgu` also recycles channels before their lifetime ends and answers reauthentication requests.
 
 To build without a C toolchain (no CMake, NASM, or C compiler), use `--no-default-features --features rustls-rustcrypto,sound`.
-That build leaves out Opus, RDP-UDP, and Kerberos for gateway authentication.
+That build leaves out Opus, Kerberos for gateway authentication, and the subsystems the `c-toolchain` feature groups: RDP-UDP and the Nano side channel, AVD DirectStream, Teams call audio, and gateway smart-card sign-in.
 
 A server that offers CredSSP version 2, 3 or 4, which CVE-2018-0886 affects, is refused; `--allow-insecure-credssp` accepts it, for a server that cannot be updated.
+
+On Windows, `--wslg-shared-memory-path <DIRECTORY>` (or `wslgsharedmemorypath:s:<DIRECTORY>` in a `.rdp` file) names the object directory of WSLg's shared memory sections, such as `WSL\{VMId}\wslg`, as `msrdc /wslgsharedmemorypath:` does.
+In RemoteApp mode the viewer then opens the RemoteApp graphics redirection channel and shows each window from the buffer the server draws it into, with its per-pixel alpha.
+Without it, or when the server does not open that channel, windows come through the graphics pipeline.
+WSLg's Weston compositor shows no window content until a client takes part in that channel when the VM's shared memory is mounted.
 
 ## Agent RPC host
 
@@ -116,7 +132,7 @@ Currently supported properties:
 - `kdcproxyname:s:<value>`
 - `alternate shell:s:<value>`
 - `shell working directory:s:<value>`
-- `redirectclipboard:i:<0|1>`
+- `redirectclipboard:i:<0|1>` (Windows and macOS)
 - `drivestoredirect:s:<value>` (Windows drive redirection)
 - `redirectdrives:i:<0|1>` (Windows drive redirection)
 - `ironrdp_smartcard:i:<0|1>` (Windows WinSCard smartcard redirection)

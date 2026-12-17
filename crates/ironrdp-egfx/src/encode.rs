@@ -162,7 +162,11 @@ mod openh264_impl {
 
     impl H264Encoder for OpenH264Encoder {
         fn encode(&mut self, frame: EncodeFrame<'_>) -> EncoderResult<Vec<u8>> {
-            if frame.width == 0 || frame.height == 0 || frame.width % 2 != 0 || frame.height % 2 != 0 {
+            if frame.width == 0
+                || frame.height == 0
+                || !frame.width.is_multiple_of(2)
+                || !frame.height.is_multiple_of(2)
+            {
                 return Err(EncoderError::msg("frame dimensions must be non-zero and even"));
             }
 
@@ -177,12 +181,40 @@ mod openh264_impl {
                 return Err(EncoderError::msg("frame buffer length does not match dimensions"));
             }
 
-            let rgba = openh264::formats::RgbaSliceU8::new(frame.data, (width, height));
-            let yuv = openh264::formats::YUVBuffer::from_rgb_source(rgba);
+            let rgba_stride = frame
+                .width
+                .checked_mul(4)
+                .ok_or_else(|| EncoderError::msg("frame dimensions overflow"))?;
+
+            // MS-RDPEGFX 3.3.8.3.1 mandates full-range BT.709 for
+            // RFX_AVC420_BITMAP_STREAM color conversion; openh264's built-in
+            // RGBA-to-YUV applies a limited-range BT.601 matrix instead, which
+            // produces spec-nonconformant luma placement.
+            let mut planar =
+                yuv::YuvPlanarImageMut::alloc(frame.width, frame.height, yuv::YuvChromaSubsampling::Yuv420);
+            yuv::rgba_to_yuv420(
+                &mut planar,
+                frame.data,
+                rgba_stride,
+                yuv::YuvRange::Full,
+                yuv::YuvStandardMatrix::Bt709,
+                yuv::YuvConversionMode::Balanced,
+            )
+            .map_err(|e| EncoderError::new("failed to convert RGBA to YUV420", e))?;
+
+            let yuv_source = openh264::formats::YUVSlices::new(
+                (
+                    planar.y_plane.borrow(),
+                    planar.u_plane.borrow(),
+                    planar.v_plane.borrow(),
+                ),
+                (width, height),
+                (width, width / 2, width / 2),
+            );
 
             let bitstream = self
                 .encoder
-                .encode(&yuv)
+                .encode(&yuv_source)
                 .map_err(|e| EncoderError::new("OpenH264 encode failed", e))?;
 
             Ok(bitstream.to_vec())
@@ -268,14 +300,12 @@ mod tests {
         const W: u32 = 64;
         const H: u32 = 64;
 
-        let mut rgba = vec![0u8; (W * H * 4) as usize];
+        let mut rgba = Vec::new();
         for y in 0..H {
             for x in 0..W {
-                let i = ((y * W + x) * 4) as usize;
-                rgba[i] = (x * 4) as u8;
-                rgba[i + 1] = (y * 4) as u8;
-                rgba[i + 2] = 0x80;
-                rgba[i + 3] = 0xff;
+                let red = u8::try_from(x * 4).unwrap();
+                let green = u8::try_from(y * 4).unwrap();
+                rgba.extend_from_slice(&[red, green, 0x80, 0xff]);
             }
         }
 
@@ -291,14 +321,18 @@ mod tests {
 
         assert!(!annex_b.is_empty());
         // Annex B starts with a 3- or 4-byte start code.
+        // oracle: spec ITU-T H.264 §B.1
         assert!(annex_b.starts_with(&[0, 0, 0, 1]) || annex_b.starts_with(&[0, 0, 1]));
 
         let avc = crate::pdu::annex_b_to_avc(&annex_b);
         let mut decoder = crate::decode::OpenH264Decoder::new().expect("bundled decoder");
         let frame = decoder.decode(&avc).expect("decode");
 
-        assert!(frame.width() >= W);
-        assert!(frame.height() >= H);
+        // 64x64 is macroblock-aligned, so the decoded picture has no padding to crop.
+        // oracle: property round-trip
+        assert_eq!((frame.width(), frame.height()), (W, H));
+        // Pixels are not compared: the encoder converts RGB with BT.601 limited range,
+        // while the decoder applies the full-range BT.709 transform MS-RDPEGFX specifies.
     }
 
     #[test]

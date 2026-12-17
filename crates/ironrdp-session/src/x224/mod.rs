@@ -1,4 +1,5 @@
 use ironrdp_bulk::BulkCompressor;
+use ironrdp_bulk::flags as bulk_flags;
 use ironrdp_core::{Decode as _, MonotonicInstant, ReadCursor, WriteBuf, decode};
 use ironrdp_dvc::{DrdynvcClient, DvcClientProcessor, DynamicChannelMut, DynamicChannelRef};
 use ironrdp_pdu::gcc::{ChannelName, ChannelOptions, Monitor};
@@ -7,23 +8,52 @@ use ironrdp_pdu::rdp::autodetect::{AutoDetectReqPdu, AutoDetectRequest, AutoDete
 use ironrdp_pdu::rdp::client_info::CompressionType;
 use ironrdp_pdu::rdp::headers::{
     BasicSecurityHeader, BasicSecurityHeaderFlags, CompressionFlags, IoChannelPdu, ShareDataCtx, ShareDataPdu,
+    VRDP_POINTER_DECLARED_LENGTH,
 };
 use ironrdp_pdu::rdp::heartbeat::HeartbeatPdu;
 use ironrdp_pdu::rdp::multitransport::{MultitransportRequestPdu, MultitransportResponsePdu};
 use ironrdp_pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode, ServerSetErrorInfoPdu};
+use ironrdp_pdu::rdp::server_notifications::{
+    KeyboardIndicators, PlaySoundPdu, SetKeyboardImeStatusPdu, SetKeyboardIndicatorsPdu, StatusCode, StatusInfoPdu,
+};
 use ironrdp_pdu::rdp::server_redirection::ServerRedirectionPdu;
 use ironrdp_pdu::rdp::session_info::{
     InfoData, LogonErrorsInfo, LogonInfoVersion1, LogonInfoVersion2, SaveSessionInfoPdu, ServerAutoReconnect,
 };
+use ironrdp_pdu::rdp::vc::ChannelControlFlags;
 use ironrdp_pdu::x224::X224;
 use ironrdp_svc::{
     ChannelFlags, StaticChannelSet, StaticVirtualChannel, SvcMessage, SvcProcessor, SvcProcessorMessages,
     client_encode_svc_messages_with_max_chunk_len,
 };
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::autodetect::AutoDetectResponder;
 use crate::{SessionError, SessionErrorExt as _, SessionResult, reason_err};
+
+/// Decodes a server notification share data PDU into the output `to_output` builds from it.
+///
+/// These PDUs only inform the client, so a malformed one is logged and skipped instead of ending the
+/// session.
+fn decode_notification<'de, T>(
+    data: &'de [u8],
+    name: &'static str,
+    to_output: impl FnOnce(T) -> ProcessorOutput,
+) -> Vec<ProcessorOutput>
+where
+    T: ironrdp_core::Decode<'de> + core::fmt::Debug,
+{
+    match decode::<T>(data) {
+        Ok(pdu) => {
+            debug!(?pdu, pdu_name = name, "Got server notification");
+            vec![to_output(pdu)]
+        }
+        Err(error) => {
+            warn!(%error, pdu_name = name, "Ignored malformed server notification");
+            Vec::new()
+        }
+    }
+}
 
 /// X224 Processor output
 #[derive(Debug, Clone)]
@@ -113,6 +143,22 @@ pub enum ProcessorOutput {
     /// The client must close the connection and reconnect to the target it describes. Informational PDUs
     /// (`LB_NOREDIRECT`) are not reported.
     ServerRedirection(Box<ServerRedirectionPdu>),
+    /// Set Keyboard Indicators PDU ([\[MS-RDPBCGR\] 2.2.8.2.1.1]): the toggle keys that are on in the session.
+    ///
+    /// [\[MS-RDPBCGR\] 2.2.8.2.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/0d335d85-0bb7-4694-a58d-8ddefb447dab
+    KeyboardIndicators(KeyboardIndicators),
+    /// Set Keyboard IME Status PDU ([\[MS-RDPBCGR\] 2.2.8.2.2.1]).
+    ///
+    /// [\[MS-RDPBCGR\] 2.2.8.2.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/969d80fd-7ae0-4123-89a5-b5e53204d0df
+    KeyboardImeStatus(SetKeyboardImeStatusPdu),
+    /// Play Sound PDU ([\[MS-RDPBCGR\] 2.2.9.1.1.5.1]): the server asks for a beep.
+    ///
+    /// [\[MS-RDPBCGR\] 2.2.9.1.1.5.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/4c1683b2-3a92-4319-8f7e-2318b3546c02
+    PlaySound(PlaySoundPdu),
+    /// Status Info PDU ([\[MS-RDPBCGR\] 2.2.5.2]): progress of a broker preparing the session.
+    ///
+    /// [\[MS-RDPBCGR\] 2.2.5.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/21cda270-0923-4302-898a-1b89f4c4904d
+    ServerStatus(StatusCode),
 }
 
 #[derive(Debug, Clone)]
@@ -275,7 +321,11 @@ impl Processor {
             self.record_bandwidth_bytes(frame.len());
             let maximum_chunk_size = self.static_channels.maximum_chunk_size();
             if let Some(svc) = self.static_channels.get_by_channel_id_mut(channel_id) {
-                let response_pdus = svc.process(data_ctx.user_data).map_err(SessionError::pdu)?;
+                let response_pdus = svc
+                    .process_with_decompression(data_ctx.user_data, |chunk, flags| {
+                        Self::decompress_static_channel_chunk(chunk, flags, bulk_decompressor)
+                    })
+                    .map_err(SessionError::pdu)?;
                 process_svc_messages(
                     response_pdus,
                     channel_id,
@@ -325,7 +375,7 @@ impl Processor {
             }
 
             let total_length = usize::from(u16::from_le_bytes([data[offset], data[offset + 1]]));
-            if total_length == 0 || offset + total_length > data.len() {
+            if total_length == 0 || data.len() < offset + total_length {
                 if offset == 0 {
                     return self.process_io_channel(data_ctx, bulk_decompressor);
                 }
@@ -333,6 +383,25 @@ impl Processor {
                     "X224",
                     "invalid concatenated Share Control PDU length: {total_length}"
                 ));
+            }
+
+            // VirtualBox's VRDP sends complete slow-path pointer shape updates with `totalLength`
+            // set to `VRDP_POINTER_DECLARED_LENGTH`.
+            // By `decode_io_channel`'s `ShareDataPdu::Pointer` invariant, any trailing
+            // concatenated PDUs are absorbed into the pointer payload and fail the complete-shape
+            // check, so `decode_io_channel` only succeeds here when `&data[offset..]` is one
+            // complete VRDP pointer shape update.
+            if total_length == VRDP_POINTER_DECLARED_LENGTH
+                && offset + total_length < data.len()
+                && let Ok(IoChannelPdu::Data(ctx)) =
+                    ironrdp_pdu::rdp::headers::decode_io_channel(SendDataIndicationCtx {
+                        user_data: &data[offset..],
+                        ..data_ctx
+                    })
+                && matches!(ctx.pdu, ShareDataPdu::Pointer(_))
+            {
+                outputs.extend(Self::process_share_data(ctx, bulk_decompressor)?);
+                break;
             }
 
             let part_ctx = SendDataIndicationCtx {
@@ -375,6 +444,37 @@ impl Processor {
                 Ok(vec![ProcessorOutput::ServerRedirection(Box::new(redirection))])
             }
         }
+    }
+
+    fn decompress_static_channel_chunk(
+        chunk: &[u8],
+        flags: ChannelControlFlags,
+        bulk_decompressor: &mut Option<BulkCompressor>,
+    ) -> Result<Vec<u8>, &'static str> {
+        let Some(decompressor) = bulk_decompressor.as_mut() else {
+            return Err("received compressed static channel data without a negotiated decompressor");
+        };
+
+        // The Channel PDU Header carries the compression package and the same
+        // history-control bits as the bulk compression flags.
+        let mut compression_flags = (flags.bits() & 0x000F_0000) >> 16;
+        if flags.contains(ChannelControlFlags::PACKET_COMPRESSED) {
+            compression_flags |= bulk_flags::PACKET_COMPRESSED;
+        }
+        if flags.contains(ChannelControlFlags::PACKET_AT_FRONT) {
+            compression_flags |= bulk_flags::PACKET_AT_FRONT;
+        }
+        if flags.contains(ChannelControlFlags::PACKET_FLUSHED) {
+            compression_flags |= bulk_flags::PACKET_FLUSHED;
+        }
+
+        decompressor
+            .decompress(chunk, compression_flags)
+            .map(|data| data.to_vec())
+            .map_err(|error| {
+                warn!(%error, "Static channel bulk decompression failed");
+                "static channel bulk decompression failed"
+            })
     }
 
     fn process_share_data(
@@ -432,9 +532,36 @@ impl Processor {
 
                 Ok(vec![ProcessorOutput::AutoReconnectFailed])
             }
-            // FIXME: workaround fix to not terminate the session on "unhandled PDU: Set Keyboard Indicators PDU"
-            ShareDataPdu::SetKeyboardIndicators(data) => {
-                debug!("Got Keyboard Indicators PDU: {data:?}");
+            ShareDataPdu::SetKeyboardIndicators(data) => Ok(decode_notification(
+                &data,
+                "Set Keyboard Indicators PDU",
+                |pdu: SetKeyboardIndicatorsPdu| ProcessorOutput::KeyboardIndicators(pdu.led_flags),
+            )),
+            ShareDataPdu::SetKeyboardImeStatus(data) => Ok(decode_notification(
+                &data,
+                "Set Keyboard IME Status PDU",
+                ProcessorOutput::KeyboardImeStatus,
+            )),
+            ShareDataPdu::PlaySound(data) => {
+                Ok(decode_notification(&data, "Play Sound PDU", ProcessorOutput::PlaySound))
+            }
+            ShareDataPdu::StatusInfoPdu(data) => {
+                Ok(decode_notification(&data, "Status Info PDU", |pdu: StatusInfoPdu| {
+                    ProcessorOutput::ServerStatus(pdu.status_code)
+                }))
+            }
+            // These are client-to-server PDUs (MS-RDPEGDI 2.2.2.3 and MS-RDPBCGR 2.2.1.17), so a server
+            // has no reason to send one. Like FreeRDP's client, this one logs an unexpected PDU and
+            // keeps the session going instead of ending it.
+            ShareDataPdu::BitmapCacheErrorPdu(_)
+            | ShareDataPdu::OffscreenCacheErrorPdu(_)
+            | ShareDataPdu::DrawNineGridErrorPdu(_)
+            | ShareDataPdu::DrawGdiPusErrorPdu(_)
+            | ShareDataPdu::BitmapCachePersistentList(_) => {
+                warn!(
+                    pdu = pdu.as_short_name(),
+                    "Ignored client-to-server PDU sent by the server"
+                );
                 Ok(Vec::new())
             }
             ShareDataPdu::ServerSetErrorInfo(ServerSetErrorInfoPdu(ErrorInfo::ProtocolIndependentCode(

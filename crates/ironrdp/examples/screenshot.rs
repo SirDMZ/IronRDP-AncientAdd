@@ -234,6 +234,10 @@ fn run(config: RunConfig) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[expect(
+    deprecated,
+    reason = "a `Config` literal must name every field, including the deprecated one"
+)]
 fn build_config(
     username: String,
     password: String,
@@ -290,6 +294,7 @@ fn build_config(
         autologon,
         enable_audio_playback: false,
         enable_audio_capture: false,
+        audio_playback_mode: None,
         compression_type,
         pointer_software_rendering: true,
         multitransport_flags: None,
@@ -305,6 +310,7 @@ fn build_config(
         hardware_id: None,
         license_cache: None,
         timezone_info: TimezoneInfo::default(),
+        dynamic_time_zone: None,
         alternate_shell: String::new(),
         work_dir: String::new(),
         remote_application_mode: false,

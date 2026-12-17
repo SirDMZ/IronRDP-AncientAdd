@@ -3,9 +3,8 @@ use std::sync::{Arc, Mutex};
 use ironrdp_core::decode;
 use ironrdp_displaycontrol::client::DisplayControlClient;
 use ironrdp_displaycontrol::pdu;
-use ironrdp_displaycontrol::server::{DisplayControlHandler, DisplayControlServer};
+use ironrdp_displaycontrol::server::DisplayControlServer;
 use ironrdp_dvc::DvcProcessor as _;
-use ironrdp_pdu::{PduResult, decode_err};
 use ironrdp_testsuite_core::encode_decode_test;
 
 encode_decode_test! {
@@ -418,25 +417,6 @@ fn client_process_rejects_trailing_bytes_after_caps() {
     assert!(!client.ready());
 }
 
-struct OutOfRangeCapsHandler;
-
-impl DisplayControlHandler for OutOfRangeCapsHandler {
-    fn capabilities(&self) -> PduResult<pdu::DisplayControlCapabilities> {
-        // More than 1024 monitors is rejected by DisplayControlCapabilities::new, per
-        // invalid_caps above.
-        pdu::DisplayControlCapabilities::new(2000, 100, 100).map_err(|e| decode_err!(e))
-    }
-}
-
-#[test]
-fn server_start_propagates_an_invalid_capabilities_override_as_an_error() {
-    // A handler deriving capabilities from real runtime state can hit the wire-encoding bound
-    // DisplayControlCapabilities::new enforces; start() must surface that as a PduResult::Err
-    // rather than let a handler's own expect()/panic tear down the connection.
-    let mut server = DisplayControlServer::new(Box::new(OutOfRangeCapsHandler));
-    assert!(server.start(0).is_err());
-}
-
 /// Decode a `DvcMessage` produced by `DisplayControlServer::start()` back into the
 /// `DisplayControlPdu` it encodes, the same round trip a real client would perform.
 fn decode_dvc(msg: &ironrdp_dvc::DvcMessage) -> pdu::DisplayControlPdu {
@@ -444,49 +424,91 @@ fn decode_dvc(msg: &ironrdp_dvc::DvcMessage) -> pdu::DisplayControlPdu {
     decode(&bytes).expect("decode dvc message")
 }
 
-struct MultiMonitorCapsHandler;
-
-impl DisplayControlHandler for MultiMonitorCapsHandler {
-    fn capabilities(&self) -> PduResult<pdu::DisplayControlCapabilities> {
-        pdu::DisplayControlCapabilities::new(2, 3840, 2400).map_err(|e| decode_err!(e))
-    }
+// oracle: the single_monitor() documentation, one 3840x2400 monitor, in the MS-RDPEDISP §2.2.2.1 wire format.
+#[test]
+fn single_monitor_capabilities_encode_one_4k_area_monitor() {
+    let encoded = ironrdp_core::encode_vec(&pdu::DisplayControlPdu::Caps(
+        pdu::DisplayControlCapabilities::single_monitor(),
+    ))
+    .unwrap();
+    #[rustfmt::skip]
+    let expected = [
+        // Header
+        0x05, 0x00, 0x00, 0x00,
+        0x14, 0x00, 0x00, 0x00,
+        // MaxNumMonitors
+        0x01, 0x00, 0x00, 0x00,
+        // MaxMonitorAreaFactorA: 3840
+        0x00, 0x0F, 0x00, 0x00,
+        // MaxMonitorAreaFactorB: 2400
+        0x60, 0x09, 0x00, 0x00,
+    ];
+    assert_eq!(encoded, expected);
 }
 
+// oracle: mutant advertising capabilities other than the ones the server was created with.
 #[test]
-fn server_start_encodes_a_multi_monitor_override() {
-    // The motivating case for a fallible, overridable capabilities(): a handler
-    // advertising more than the hardcoded single-monitor default. Verify the
-    // override's values actually reach the encoded DISPLAYCONTROL_CAPS_PDU, not
-    // just that start() succeeds.
-    let mut server = DisplayControlServer::new(Box::new(MultiMonitorCapsHandler));
-    let messages = server.start(0).expect("valid override should not error");
+fn server_start_encodes_the_configured_capabilities() {
+    let capabilities = pdu::DisplayControlCapabilities::new(2, 3840, 2400).unwrap();
+    let mut server = DisplayControlServer::new(capabilities);
+    let messages = server.start(0).expect("start should succeed");
     assert_eq!(messages.len(), 1);
     match decode_dvc(&messages[0]) {
-        pdu::DisplayControlPdu::Caps(caps) => {
-            assert_eq!(caps, pdu::DisplayControlCapabilities::new(2, 3840, 2400).unwrap());
-        }
+        pdu::DisplayControlPdu::Caps(caps) => assert_eq!(caps, capabilities),
         other => panic!("expected DisplayControlPdu::Caps, got {other:?}"),
     }
 }
 
-struct DefaultCapsHandler;
-
-impl DisplayControlHandler for DefaultCapsHandler {}
-
+// oracle: mutant dropping, reordering or repeating received layouts.
 #[test]
-fn server_start_encodes_the_default_capabilities_when_not_overridden() {
-    // The default capabilities() impl (single monitor, 3840x2400) was the
-    // hardcoded start() literal before this PR and remains untested; pin it so a
-    // regression in the default constants or the .into() encoding step is caught.
-    let mut server = DisplayControlServer::new(Box::new(DefaultCapsHandler));
-    let messages = server.start(0).expect("default capabilities should not error");
-    assert_eq!(messages.len(), 1);
-    match decode_dvc(&messages[0]) {
-        pdu::DisplayControlPdu::Caps(caps) => {
-            assert_eq!(caps, pdu::DisplayControlCapabilities::new(1, 3840, 2400).unwrap());
-        }
-        other => panic!("expected DisplayControlPdu::Caps, got {other:?}"),
-    }
+fn server_hands_over_each_received_layout_once_in_order() {
+    let layout = |width| {
+        pdu::DisplayControlMonitorLayout::new(&[pdu::MonitorLayoutEntry::new_primary(width, 768).unwrap()]).unwrap()
+    };
+    let encode = |layout: &pdu::DisplayControlMonitorLayout| {
+        ironrdp_core::encode_vec(&pdu::DisplayControlPdu::MonitorLayout(layout.clone())).unwrap()
+    };
+    let mut server = DisplayControlServer::new(pdu::DisplayControlCapabilities::single_monitor());
+    let (first, second) = (layout(1024), layout(1280));
+
+    server.process(0, &encode(&first)).unwrap();
+    server.process(0, &encode(&second)).unwrap();
+
+    assert_eq!(server.take_monitor_layouts(), [first, second]);
+    assert!(server.take_monitor_layouts().is_empty());
+}
+
+// oracle: mutant leaving DisplayControlServer without a 64 KiB DVC message size bound.
+#[test]
+fn display_control_bounds_inbound_dvc_messages() {
+    let server = DisplayControlServer::new(pdu::DisplayControlCapabilities::single_monitor());
+    assert_eq!(server.max_message_size(), Some(64 * 1024));
+}
+
+/// MS-RDPEDISP [2.2.2.2] DISPLAYCONTROL_MONITOR_LAYOUT_PDU is an 8-byte header, `MonitorLayoutSize` and `NumMonitors`,
+/// then 40 bytes per monitor, up to the `MaxNumMonitors` the server advertises.
+/// The server's bound holds a layout of the most monitors its capabilities can advertise.
+///
+/// [2.2.2.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedisp/22741217-12a0-4fb8-b5a0-df43905aaf06
+// oracle: spec MS-RDPEDISP §2.2.2.2
+#[test]
+fn display_control_bound_holds_a_layout_of_the_most_monitors_it_can_advertise() {
+    // The most monitors `DisplayControlCapabilities` accepts.
+    let capabilities = pdu::DisplayControlCapabilities::new(1024, 1024, 1024).unwrap();
+    let monitors: Vec<_> = (0..1024)
+        .map(|index| match index {
+            0 => primary(200, 200),
+            _ => secondary(200, 200, index * 200, 0),
+        })
+        .collect();
+    let layout = pdu::DisplayControlPdu::MonitorLayout(pdu::DisplayControlMonitorLayout::new(&monitors).unwrap());
+    let layout = ironrdp_core::encode_vec(&layout).unwrap();
+    let mut server = DisplayControlServer::new(capabilities);
+
+    assert_eq!(layout.len(), 8 + 4 + 4 + 1024 * 40);
+    assert!(layout.len() <= server.max_message_size().unwrap());
+    server.process(0, &layout).unwrap();
+    assert_eq!(server.take_monitor_layouts().len(), 1);
 }
 
 #[test]
@@ -554,4 +576,59 @@ fn client_reopened_by_the_server_waits_for_new_caps() {
 
     client.process(&caps(2, 2)).expect("caps should be processed");
     assert_eq!(max_num_monitors(&client), Some(2), "the reopened channel's own caps");
+}
+
+/// A server sends only DISPLAYCONTROL_CAPS_PDU ([MS-RDPEDISP 2.2.2.1]), which is 20 bytes,
+/// so the client refuses to reassemble a Display Control message declared larger than 4 KiB.
+///
+/// [MS-RDPEDISP 2.2.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedisp/8989a211-984e-4ecc-80f3-60694fc4b476
+// oracle: regression #2782
+// oracle: spec MS-RDPEDISP §2.2.2.1
+#[test]
+fn client_refuses_a_data_first_declaring_more_than_its_bound() {
+    use ironrdp_core::encode_vec;
+    use ironrdp_dvc::pdu::{CreateRequestPdu, DataFirstPdu, DrdynvcDataPdu, DrdynvcServerPdu};
+    use ironrdp_svc::SvcProcessor as _;
+
+    let mut client =
+        ironrdp_dvc::DrdynvcClient::new().with_dynamic_channel(DisplayControlClient::new(|_caps| Ok(Vec::new())));
+    let create = encode_vec(&DrdynvcServerPdu::Create(CreateRequestPdu::new(
+        1,
+        ironrdp_displaycontrol::CHANNEL_NAME.to_owned(),
+    )))
+    .expect("Create Request should encode");
+    client.process(&create).expect("Create Request should be processed");
+
+    let caps = encode_vec(&pdu::DisplayControlPdu::Caps(
+        pdu::DisplayControlCapabilities::new(2, 1920, 1080).unwrap(),
+    ))
+    .unwrap();
+    assert_eq!(caps.len(), 20);
+    let data_first = |total_size: u32| {
+        encode_vec(&DrdynvcServerPdu::Data(DrdynvcDataPdu::DataFirst(DataFirstPdu::new(
+            1,
+            total_size,
+            caps.clone(),
+        ))))
+        .expect("DataFirst should encode")
+    };
+    let ready = |client: &ironrdp_dvc::DrdynvcClient| {
+        client
+            .get_dvc::<DisplayControlClient>()
+            .expect("open")
+            .processor()
+            .ready()
+    };
+
+    assert!(client.process(&data_first(4 * 1024 + 1)).is_err());
+    assert!(!ready(&client));
+
+    // A message of exactly the bound is still reassembled.
+    assert!(client.process(&data_first(4 * 1024)).unwrap().is_empty());
+    assert!(!ready(&client));
+
+    client
+        .process(&data_first(20))
+        .expect("a complete caps PDU should be processed");
+    assert!(ready(&client));
 }

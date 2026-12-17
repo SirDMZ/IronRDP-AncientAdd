@@ -81,7 +81,7 @@ jobs:
             target: x86_64-apple-darwin
             os_arch: macos-x64
             macos_deployment_target: '10.13'
-          - runner: macos-14
+          - runner: macos-15
             target: aarch64-apple-darwin
             os_arch: macos-arm64
             macos_deployment_target: '11.0'
@@ -206,6 +206,9 @@ jobs:
         run: |
           if ($env:RUNNER_OS -eq 'Windows') {
             $env:RUSTFLAGS = '-C target-feature=+crt-static'
+            # Release tags may predate the toolchain file, so create it outside the checkout.
+            $env:CMAKE_TOOLCHAIN_FILE = Join-Path $env:RUNNER_TEMP 'opus-static-runtime.cmake'
+            Set-Content -LiteralPath $env:CMAKE_TOOLCHAIN_FILE -Value 'set(OPUS_STATIC_RUNTIME ON CACHE BOOL "Build Opus with the static MSVC runtime")'
           }
 
           if ($env:RUNNER_OS -eq 'macOS') {
@@ -254,7 +257,7 @@ jobs:
     needs: [select-package, build]
     # All-or-nothing on purpose: with `fail-fast: false`, if any one of the matrix legs fails,
     # `needs.build.result` is not 'success' and NO assets are uploaded, rather than publishing a
-    # partial set. The Release itself is already published by release-plz, so a failed build leaves
+    # partial set. The Release itself is already published by release-crates.yml, so a failed build leaves
     # it without binaries; recovery is re-running this workflow. The final `gh release upload
     # --clobber` and the notes step below are both idempotent, so re-runs are safe.
     if: ${{ always() && needs.select-package.outputs.package != '' && needs.build.result == 'success' }}

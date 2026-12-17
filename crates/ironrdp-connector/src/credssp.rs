@@ -5,10 +5,10 @@ use ironrdp_pdu::{PduHint, nego};
 // feature and used only by the smart-card credential path.
 #[cfg(feature = "scard")]
 use picky::key::PrivateKey;
+use picky_asn1_x509::oids;
 #[cfg(feature = "scard")]
-use picky_asn1_x509::{Certificate, ExtensionView, GeneralName, oids};
-#[cfg(feature = "scard")]
-use sspi::Secret;
+use picky_asn1_x509::{Certificate, ExtensionView, GeneralName};
+use picky_krb::gss_api::{ApplicationTag0, GssApiNegInit, MechType, NegTokenTarg1};
 use sspi::Username;
 use sspi::credssp::{self, ClientState, CredSspClient};
 use sspi::generator::{Generator, NetworkRequest};
@@ -62,12 +62,28 @@ impl KerberosConfig {
     }
 }
 
+/// The security package CredSSP authenticates with, and the Kerberos configuration it uses.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum CredsspAuth {
+    /// NTLM only.
+    Ntlm,
+    /// SPNEGO, preferring Kerberos and allowing NTLM.
+    ///
+    /// - `None`: Kerberos is used when sspi finds a KDC for the user's realm when the exchange starts, and NTLM
+    ///   otherwise.
+    /// - `Some`: Kerberos is used from the start, with the given KDC or one found from the user's realm. NTLM is used
+    ///   only when the server selects it or for some early Kerberos errors. In the CredSSP exchange, a KDC that cannot
+    ///   be reached usually surfaces after that point and fails the exchange instead of falling back.
+    Negotiate(Option<KerberosConfig>),
+    /// SPNEGO restricted to Kerberos: NTLM is never negotiated or used as a fallback. Without a configuration, the KDC
+    /// is found from the user's realm.
+    Kerberos(Option<KerberosConfig>),
+}
+
 impl From<KerberosConfig> for sspi::KerberosConfig {
     fn from(val: KerberosConfig) -> Self {
-        sspi::KerberosConfig {
-            kdc_resolution: val.kdc_resolution.into(),
-            client_computer_name: val.hostname,
-        }
+        sspi::KerberosConfig::new(val.kdc_resolution.into(), val.hostname)
     }
 }
 
@@ -114,8 +130,23 @@ pub struct CredsspSequence {
     selected_protocol: nego::SecurityProtocol,
     allow_insecure_versions: bool,
     remote_guard: bool,
+    restricted_admin: bool,
+    negotiating: bool,
+    pending_kerberos: Option<bool>,
+    kerberos: Option<bool>,
     #[cfg(feature = "remote-guard")]
     remote_guard_ntlm: bool,
+}
+
+/// Which credential, if any, CredSSP delegates to the server once authentication succeeds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Delegation {
+    /// Delegate the password or smart-card credential (ordinary NLA).
+    Credentials,
+    /// Delegate empty credentials (Restricted Admin Mode).
+    None,
+    /// Delegate a Remote Credential Guard logon (`TSRemoteGuardCreds`).
+    RemoteGuard,
 }
 
 #[derive(Debug, PartialEq)]
@@ -146,7 +177,7 @@ impl CredsspSequence {
         protocol: nego::SecurityProtocol,
         server_name: ServerName,
         server_public_key: Vec<u8>,
-        kerberos_config: Option<KerberosConfig>,
+        auth: CredsspAuth,
     ) -> ConnectorResult<(Self, credssp::TsRequest)> {
         Self::init_with_mode(
             credentials,
@@ -154,8 +185,8 @@ impl CredsspSequence {
             protocol,
             server_name,
             server_public_key,
-            kerberos_config,
-            false,
+            auth,
+            Delegation::Credentials,
         )
     }
 
@@ -164,7 +195,7 @@ impl CredsspSequence {
         connector: &crate::ClientConnector,
         server_name: ServerName,
         server_public_key: Vec<u8>,
-        kerberos_config: Option<KerberosConfig>,
+        auth: CredsspAuth,
     ) -> ConnectorResult<(Self, credssp::TsRequest)> {
         let crate::ClientConnectorState::Credssp { selected_protocol } = connector.state else {
             return Err(general_err!("invalid connector state for CredSSP sequence"));
@@ -175,8 +206,14 @@ impl CredsspSequence {
             selected_protocol,
             server_name,
             server_public_key,
-            kerberos_config,
-            connector.remote_guard_enabled(),
+            auth,
+            if connector.remote_guard_enabled() {
+                Delegation::RemoteGuard
+            } else if connector.restricted_admin_enabled() {
+                Delegation::None
+            } else {
+                Delegation::Credentials
+            },
         )?;
         sequence.allow_insecure_versions = connector.allows_insecure_credssp();
         #[cfg(feature = "remote-guard")]
@@ -192,6 +229,16 @@ impl CredsspSequence {
 
     pub fn remote_guard_enabled(&self) -> bool {
         self.remote_guard
+    }
+
+    /// Whether this exchange delegates empty credentials (Restricted Admin Mode).
+    pub fn restricted_admin_enabled(&self) -> bool {
+        self.restricted_admin
+    }
+
+    /// Reports Kerberos only after this CredSSP exchange completes successfully.
+    pub fn kerberos_authenticated(&self) -> bool {
+        self.is_finished() && self.kerberos == Some(true)
     }
 
     #[cfg(all(feature = "__test", feature = "remote-guard"))]
@@ -239,13 +286,20 @@ impl CredsspSequence {
         protocol: nego::SecurityProtocol,
         server_name: ServerName,
         server_public_key: Vec<u8>,
-        kerberos_config: Option<KerberosConfig>,
-        remote_guard: bool,
+        auth: CredsspAuth,
+        delegation: Delegation,
     ) -> ConnectorResult<(Self, credssp::TsRequest)> {
+        let remote_guard = delegation == Delegation::RemoteGuard;
         if remote_guard
             && !matches!(
-                kerberos_config.as_ref().map(|cfg| &cfg.kdc_resolution),
-                Some(KdcResolution::KdcUrl(_))
+                &auth,
+                CredsspAuth::Negotiate(Some(KerberosConfig {
+                    kdc_resolution: KdcResolution::KdcUrl(_),
+                    ..
+                })) | CredsspAuth::Kerberos(Some(KerberosConfig {
+                    kdc_resolution: KdcResolution::KdcUrl(_),
+                    ..
+                }))
             )
         {
             return Err(general_err!("RCG requires an explicit Kerberos configuration"));
@@ -271,22 +325,32 @@ impl CredsspSequence {
                 Some(config) => {
                     let cert: Certificate = picky_asn1_der::from_bytes(&config.certificate)
                         .map_err(|_e| general_err!("can't parse certificate"))?;
-                    let key = PrivateKey::from_pkcs1(&config.private_key)
-                        .map_err(|_e| general_err!("can't parse private key"))?;
+                    let (private_key, scard_type) = match &config.key {
+                        crate::SmartCardKey::Emulated(key) => (
+                            Some(
+                                PrivateKey::from_pkcs1(key)
+                                    .map_err(|_e| general_err!("can't parse private key"))?
+                                    .into(),
+                            ),
+                            sspi::SmartCardType::Emulated {
+                                scard_pin: pin.as_bytes().to_vec().into(),
+                            },
+                        ),
+                        crate::SmartCardKey::Device(backend) => (None, backend.clone()),
+                    };
                     let identity = sspi::SmartCardIdentity {
                         username: extract_user_principal_name(&cert)
                             .or_else(|| extract_user_name(&cert))
                             .unwrap_or_default(),
                         certificate: cert,
+                        ca_cert: None,
                         reader_name: config.reader_name.clone(),
                         card_name: None,
                         container_name: Some(config.container_name.clone()),
                         csp_name: config.csp_name.clone(),
                         pin: pin.as_bytes().to_vec().into(),
-                        private_key: Some(key.into()),
-                        scard_type: sspi::SmartCardType::Emulated {
-                            scard_pin: Secret::new(pin.as_bytes().to_vec()),
-                        },
+                        private_key,
+                        scard_type,
                     };
                     sspi::Credentials::SmartCard(Box::new(identity))
                 }
@@ -300,25 +364,33 @@ impl CredsspSequence {
 
         let service_principal_name = format!("TERMSRV/{}", &server_name);
 
-        let client_mode = match kerberos_config {
-            Some(ref krb_config) => {
-                let credssp_config = Box::new(Into::<sspi::KerberosConfig>::into(krb_config.clone()));
-                debug!(?credssp_config);
-                credssp::ClientMode::Negotiate(sspi::NegotiateConfig {
-                    protocol_config: credssp_config,
-                    package_list: None,
-                    client_computer_name: server_name,
-                })
+        let kerberos_only = matches!(auth, CredsspAuth::Kerberos(_));
+        let negotiating = !matches!(auth, CredsspAuth::Ntlm);
+        let client_mode = match auth {
+            CredsspAuth::Ntlm => credssp::ClientMode::Ntlm(sspi::ntlm::NtlmConfig::default()),
+            CredsspAuth::Negotiate(kerberos_config) | CredsspAuth::Kerberos(kerberos_config) => {
+                // Without a Kerberos configuration, Negotiate starts from NTLM and switches to Kerberos when sspi
+                // finds a KDC for the user's realm; with only Kerberos allowed, sspi switches unconditionally.
+                let protocol_config: Box<dyn sspi::negotiate::ProtocolConfig> = match kerberos_config {
+                    Some(krb_config) => Box::new(Into::<sspi::KerberosConfig>::into(krb_config)),
+                    None => Box::new(sspi::ntlm::NtlmConfig::default()),
+                };
+                debug!(?protocol_config, kerberos_only);
+                credssp::ClientMode::Negotiate(sspi::NegotiateConfig::new(
+                    protocol_config,
+                    kerberos_only.then(|| "kerberos".to_owned()),
+                    server_name,
+                ))
             }
-            None => credssp::ClientMode::Ntlm(sspi::ntlm::NtlmConfig::default()),
         };
 
-        let mode = credssp::CredSspMode::WithCredentials;
-        #[cfg(feature = "remote-guard")]
-        let mode = if remote_guard {
-            credssp::CredSspMode::RemoteGuard
-        } else {
-            mode
+        let mode = match delegation {
+            Delegation::Credentials => credssp::CredSspMode::WithCredentials,
+            Delegation::None => credssp::CredSspMode::CredentialLess,
+            #[cfg(feature = "remote-guard")]
+            Delegation::RemoteGuard => credssp::CredSspMode::RemoteGuard,
+            #[cfg(not(feature = "remote-guard"))]
+            Delegation::RemoteGuard => credssp::CredSspMode::WithCredentials,
         };
         let client = CredSspClient::new(
             server_public_key,
@@ -335,6 +407,10 @@ impl CredsspSequence {
             selected_protocol: protocol,
             allow_insecure_versions: false,
             remote_guard,
+            restricted_admin: delegation == Delegation::None,
+            negotiating,
+            pending_kerberos: None,
+            kerberos: None,
             #[cfg(feature = "remote-guard")]
             remote_guard_ntlm: false,
         };
@@ -397,6 +473,17 @@ impl CredsspSequence {
     }
 
     pub fn process_ts_request(&mut self, request: credssp::TsRequest) -> CredsspProcessGenerator<'_> {
+        // SSPI accepts supportedMech while negotiation is in progress.
+        self.pending_kerberos = if self.negotiating {
+            request
+                .nego_tokens
+                .as_deref()
+                .and_then(|token| picky_asn1_der::from_bytes::<NegTokenTarg1>(token).ok())
+                .and_then(|token| token.0.supported_mech.0)
+                .map(|mech| is_kerberos_mechanism(&mech.0))
+        } else {
+            None
+        };
         self.client.process(request)
     }
 
@@ -417,6 +504,27 @@ impl CredsspSequence {
 
                 debug!(message = ?ts_request_from_client, "Send");
 
+                if self.negotiating && self.kerberos.is_none() {
+                    self.kerberos = ts_request_from_client
+                        .nego_tokens
+                        .as_deref()
+                        .and_then(|token| picky_asn1_der::from_bytes::<ApplicationTag0<GssApiNegInit>>(token).ok())
+                        .and_then(|token| token.0.neg_token_init.0.mech_types.0)
+                        .and_then(|mechanisms| mechanisms.0.0.into_iter().next())
+                        .map(|mech| is_kerberos_mechanism(&mech));
+                }
+                if let Some(kerberos) = self.pending_kerberos.take() {
+                    self.kerberos = Some(kerberos);
+                }
+                let verifying_mic = ts_request_from_client
+                    .nego_tokens
+                    .as_deref()
+                    .and_then(|token| picky_asn1_der::from_bytes::<NegTokenTarg1>(token).ok())
+                    .is_some_and(|token| token.0.mech_list_mic.0.is_some());
+                // SSPI ignores supportedMech during MIC verification and after public-key binding.
+                if verifying_mic || ts_request_from_client.pub_key_auth.is_some() {
+                    self.negotiating = false;
+                }
                 let written = write_credssp_request(ts_request_from_client, output)?;
 
                 Ok((Written::from_size(written)?, next_state))
@@ -430,6 +538,10 @@ impl CredsspSequence {
 
         Ok(size)
     }
+}
+
+fn is_kerberos_mechanism(mechanism: &MechType) -> bool {
+    mechanism.0 == oids::krb5() || mechanism.0 == oids::ms_krb5() || mechanism.0 == oids::iakerb5()
 }
 
 #[cfg(feature = "scard")]

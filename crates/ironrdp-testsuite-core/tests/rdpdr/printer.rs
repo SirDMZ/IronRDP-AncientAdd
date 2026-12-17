@@ -3,15 +3,18 @@
 use std::sync::Arc;
 
 use ironrdp_core::{decode, encode_vec};
+use ironrdp_pdu::PduResult;
 use ironrdp_rdpdr::pdu::RdpdrPdu;
 use ironrdp_rdpdr::pdu::efs::{
-    DeviceAnnounceHeader, NtStatus, RDPDR_PRINTER_ANNOUNCE_FLAG_ASCII, RDPDR_PRINTER_ANNOUNCE_FLAG_DEFAULTPRINTER,
-    RDPDR_PRINTER_ANNOUNCE_FLAG_NETWORKPRINTER, ServerDeviceAnnounceResponse,
+    DeviceAnnounceHeader, DeviceControlRequest, NtStatus, RDPDR_PRINTER_ANNOUNCE_FLAG_ASCII,
+    RDPDR_PRINTER_ANNOUNCE_FLAG_DEFAULTPRINTER, RDPDR_PRINTER_ANNOUNCE_FLAG_NETWORKPRINTER,
+    RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT, ServerDeviceAnnounceResponse, ServerDriveIoRequest,
 };
 use ironrdp_rdpdr::pdu::epc::{
     AddPrinterCacheData, DeletePrinterCacheData, PrinterCacheData, PrinterUsingXps, RenamePrinterCacheData,
     UpdatePrinterCacheData,
 };
+use ironrdp_rdpdr::pdu::esc::{ScardCall, ScardIoCtlCode};
 use ironrdp_rdpdr::{
     InMemoryRdpdrPrinterCacheStore, NoopRdpdrBackend, Rdpdr, RdpdrPort, RdpdrPortKind, RdpdrPrinter,
     RdpdrPrinterCacheEntry, RdpdrPrinterCacheStore,
@@ -19,8 +22,8 @@ use ironrdp_rdpdr::{
 use ironrdp_svc::{SvcMessage, SvcProcessor as _};
 
 use super::{
-    announce_client_id, encoded_server_client_id_confirm, negotiate_printer_capability, read_u32, read_u32_as_usize,
-    utf16le_to_string,
+    announce_client_id, assert_empty_device_announce, encoded_server_client_id_confirm, negotiate_printer_capability,
+    read_u32, read_u32_as_usize, utf16le_to_string,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -76,12 +79,7 @@ fn announced_printers(message: &SvcMessage) -> Vec<AnnouncedPrinter> {
 fn announce_after_logon(rdpdr: &mut Rdpdr) -> SvcMessage {
     let client_id = announce_client_id(rdpdr, 12);
     negotiate_printer_capability(rdpdr);
-    assert!(
-        rdpdr
-            .process(&encoded_server_client_id_confirm(client_id))
-            .unwrap()
-            .is_empty()
-    );
+    assert_empty_device_announce(&rdpdr.process(&encoded_server_client_id_confirm(client_id)).unwrap());
     let mut messages = rdpdr.process(&encode_vec(&RdpdrPdu::UserLoggedon).unwrap()).unwrap();
     assert_eq!(messages.len(), 1);
     messages.remove(0)
@@ -163,12 +161,7 @@ fn legacy_printer_helpers_get_distinct_ports_and_one_capability() {
     // General and printer capability sets only.
     assert_eq!(u16::from_le_bytes([encoded[4], encoded[5]]), 2);
 
-    assert!(
-        rdpdr
-            .process(&encoded_server_client_id_confirm(client_id))
-            .unwrap()
-            .is_empty()
-    );
+    assert_empty_device_announce(&rdpdr.process(&encoded_server_client_id_confirm(client_id)).unwrap());
     let announcement = rdpdr.process(&encode_vec(&RdpdrPdu::UserLoggedon).unwrap()).unwrap();
     let dos_names = announced_printers(&announcement[0])
         .into_iter()
@@ -514,6 +507,71 @@ fn xps_mode_request_is_ignored_for_printers_without_xps_support() {
     };
 
     assert!(rdpdr.process(&encode_vec(&xps).unwrap()).unwrap().is_empty());
+}
+
+/// Records the printers the server switches to XPS mode.
+#[derive(Debug, Default)]
+struct XpsTrackingBackend {
+    xps_devices: Arc<std::sync::Mutex<Vec<u32>>>,
+}
+
+ironrdp_core::impl_as_any!(XpsTrackingBackend);
+
+impl ironrdp_rdpdr::RdpdrBackend for XpsTrackingBackend {
+    fn handle_server_device_announce_response(&mut self, _pdu: ServerDeviceAnnounceResponse) -> PduResult<()> {
+        Ok(())
+    }
+
+    fn handle_scard_call(
+        &mut self,
+        _req: DeviceControlRequest<ScardIoCtlCode>,
+        _call: ScardCall,
+    ) -> PduResult<Vec<SvcMessage>> {
+        Ok(Vec::new())
+    }
+
+    fn handle_drive_io_request(&mut self, _req: ServerDriveIoRequest) -> PduResult<Vec<SvcMessage>> {
+        Ok(Vec::new())
+    }
+
+    fn handle_printer_using_xps(&mut self, device_id: u32) -> PduResult<()> {
+        self.xps_devices.lock().unwrap().push(device_id);
+        Ok(())
+    }
+}
+
+// oracle: spec MS-RDPEPC §2.2.2.1 (RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT marks a printer that supports XPS) and §2.2.2.2 (DR_PRN_USING_XPS is received only for such printers, which the client then marks in XPS mode)
+#[test]
+fn xps_printer_announces_the_xps_flag_and_hands_the_xps_switch_to_the_backend() {
+    let backend = XpsTrackingBackend::default();
+    let xps_devices = Arc::clone(&backend.xps_devices);
+    let mut rdpdr = Rdpdr::new(Box::new(backend), "IronRDP".to_owned())
+        .with_redirected_printer(
+            RdpdrPrinter::new(42, "Office".to_owned(), "Driver".to_owned())
+                .with_network(false)
+                .with_default(true)
+                .with_xps(true),
+        )
+        .with_redirected_printer(RdpdrPrinter::new(43, "Plain".to_owned(), "Driver".to_owned()).with_network(false));
+
+    let flags: Vec<u32> = announced_printers(&announce_after_logon(&mut rdpdr))
+        .into_iter()
+        .map(|printer| printer.flags)
+        .collect();
+    for printer_id in [42, 43] {
+        let xps = PrinterUsingXps { printer_id, flags: 0 };
+        assert!(rdpdr.process(&encode_vec(&xps).unwrap()).unwrap().is_empty());
+    }
+
+    assert_eq!(
+        flags,
+        [
+            RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT | RDPDR_PRINTER_ANNOUNCE_FLAG_DEFAULTPRINTER,
+            0
+        ]
+    );
+    // The printer announced without XPS support stays in its original mode.
+    assert_eq!(*xps_devices.lock().unwrap(), [42]);
 }
 
 #[test]

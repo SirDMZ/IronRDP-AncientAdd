@@ -1,5 +1,16 @@
 pub mod image;
 
+fn ensure_native_audio_attached(
+    attached: Option<&std::sync::Arc<crate::audio::AudioShared>>,
+    audio: &std::sync::Arc<crate::audio::AudioShared>,
+) -> Result<(), Box<crate::error::ffi::IronRdpError>> {
+    if attached.is_some_and(|attached| std::sync::Arc::ptr_eq(attached, audio)) {
+        Ok(())
+    } else {
+        Err("native audio belongs to another connection".into())
+    }
+}
+
 /// Encodes windowing orders as a complete slow-path Orders update ([MS-RDPBCGR] 2.2.9.1.1.3.1
 /// Slow-Path Graphics Update carrying an [MS-RDPEGDI] 2.2.2.1 Orders Update), the byte form this
 /// API exposed before orders were decoded.
@@ -25,11 +36,13 @@ pub mod ffi {
     use std::collections::VecDeque;
 
     use super::image::ffi::DecodedImage;
+    use crate::audio::ffi::NativeAudio;
     use crate::clipboard::message::ffi::{
         ClipboardFormatId, ClipboardFormatIterator, ClipboardMessage, FormatDataResponse,
     };
     use crate::connector::activation::ffi::ConnectionActivationSequence;
     use crate::connector::result::ffi::ConnectionResult;
+    use crate::dvc::direct_channel::{DirectDvcChannelProcessor, DirectDvcMessage};
     use crate::dvc::dvc_pipe_proxy_message_queue::ffi::DvcPipeProxyMessage;
     use crate::error::ffi::IronRdpError;
     use crate::error::{IncorrectEnumTypeError, ValueConsumedError};
@@ -41,8 +54,9 @@ pub mod ffi {
     #[diplomat::attr(dotnet, manually_disposable)]
     #[diplomat::opaque_mut]
     pub struct ActiveStage(
-        pub ironrdp::session::ActiveStage,
-        pub ironrdp::connector::connection_activation::ConnectionActivationFactory,
+        pub(crate) ironrdp::session::ActiveStage,
+        pub(crate) ironrdp::connector::connection_activation::ConnectionActivationFactory,
+        pub(crate) Option<std::sync::Arc<crate::audio::AudioShared>>,
     );
 
     #[diplomat::attr(dotnet, manually_disposable)]
@@ -126,7 +140,21 @@ pub mod ffi {
     }
 
     impl ActiveStage {
+        fn validate_direct_dvc_endpoint(&self, channel_id: u32, endpoint_id: u64) -> Result<(), Box<IronRdpError>> {
+            let Some(channel) = self.0.get_dvc_by_channel_id::<DirectDvcChannelProcessor>(channel_id) else {
+                return Err("direct DVC channel is not open".into());
+            };
+            if !channel.processor().is_active_endpoint(endpoint_id) {
+                return Err("direct DVC endpoint is no longer active".into());
+            }
+            if self.0.dvc_tunnel_for_channel(channel_id).is_some() {
+                return Err("direct DVC channel is routed through a multitransport tunnel".into());
+            }
+            Ok(())
+        }
+
         pub fn new(connection_result: &mut ConnectionResult) -> Result<Box<Self>, Box<IronRdpError>> {
+            let audio = connection_result.1.take();
             let connection_result = connection_result
                 .0
                 .take()
@@ -149,7 +177,7 @@ pub mod ffi {
             .build();
             stage.set_window_support_level(window_support_level);
 
-            Ok(Box::new(ActiveStage(stage, activation_factory)))
+            Ok(Box::new(ActiveStage(stage, activation_factory, audio)))
         }
 
         /// Produces a fresh connection activation sequence to drive the Deactivation-Reactivation
@@ -194,6 +222,20 @@ pub mod ffi {
         /// not call it concurrently with other methods of this `ActiveStage`.
         pub fn poll_rdpdr_deferred(&mut self) -> Result<Box<ActiveStageOutputIterator>, Box<IronRdpError>> {
             let outputs = self.poll_rdpdr_deferred_output()?;
+            Ok(Box::new(ActiveStageOutputIterator(outputs.into())))
+        }
+
+        /// Drains captured audio and audio channel closures into transport frames.
+        pub fn poll_audio(&mut self, audio: &NativeAudio) -> Result<Box<ActiveStageOutputIterator>, Box<IronRdpError>> {
+            super::ensure_native_audio_attached(self.2.as_ref(), &audio.0)?;
+            let outputs = crate::audio::poll_audio(&mut self.0, &audio.0)?;
+            Ok(Box::new(ActiveStageOutputIterator(outputs.into())))
+        }
+
+        /// Stops native playback and capture for this connection.
+        pub fn stop_audio(&mut self, audio: &NativeAudio) -> Result<Box<ActiveStageOutputIterator>, Box<IronRdpError>> {
+            super::ensure_native_audio_attached(self.2.as_ref(), &audio.0)?;
+            let outputs = crate::audio::stop_audio(&mut self.0, &audio.0)?;
             Ok(Box::new(ActiveStageOutputIterator(outputs.into())))
         }
 
@@ -324,6 +366,53 @@ pub mod ffi {
             }
 
             let frame = self.0.encode_dvc_messages(messages)?;
+            Ok(Box::new(VecU8(frame)))
+        }
+
+        /// Encodes `data` in a DYNVC_DATA PDU ([MS-RDPEDYC] section 2.2.3.2, "DVC Data (DYNVC_DATA)").
+        ///
+        /// Rejects an inactive endpoint or a channel moved to a multitransport tunnel.
+        /// The endpoint is checked during encoding.
+        /// Serialize inbound processing, encoding, and transport writes, and write this frame before processing a later close or reopen.
+        ///
+        /// [MS-RDPEDYC]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedyc/11402a8d-7ad8-49a7-a7d4-1458b7ac3fea
+        pub fn send_direct_dvc_data(
+            &mut self,
+            channel_id: u32,
+            endpoint_id: u64,
+            data: &[u8],
+        ) -> Result<Box<VecU8>, Box<IronRdpError>> {
+            self.validate_direct_dvc_endpoint(channel_id, endpoint_id)?;
+
+            let messages = ironrdp::dvc::encode_dvc_messages(
+                channel_id,
+                vec![Box::new(DirectDvcMessage(data.to_vec()))],
+                ironrdp::svc::ChannelFlags::empty(),
+            )?;
+            let frame = self.0.encode_dvc_messages(messages)?;
+            Ok(Box::new(VecU8(frame)))
+        }
+
+        /// Encodes a DYNVC_CLOSE PDU ([MS-RDPEDYC] section 2.2.4, "Closing a DVC (DYNVC_CLOSE)").
+        ///
+        /// Rejects an inactive endpoint, a channel moved to a multitransport tunnel, or a channel that is not open.
+        /// The endpoint is checked during encoding.
+        /// Serialize inbound processing, encoding, and transport writes, and write this frame before processing a later close or reopen.
+        ///
+        /// [MS-RDPEDYC]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpedyc/c02dfd21-ccbc-4254-985b-3ef6dd115dec
+        pub fn close_direct_dvc_channel(
+            &mut self,
+            channel_id: u32,
+            endpoint_id: u64,
+        ) -> Result<Box<VecU8>, Box<IronRdpError>> {
+            self.validate_direct_dvc_endpoint(channel_id, endpoint_id)?;
+
+            let close = self
+                .0
+                .get_svc_processor_mut::<ironrdp::dvc::DrdynvcClient>()
+                .and_then(|drdynvc| drdynvc.close_channel(channel_id))
+                .ok_or("direct DVC channel is not open")?;
+            let frame = self.0.encode_dvc_messages(vec![close])?;
             Ok(Box::new(VecU8(frame)))
         }
 
@@ -632,6 +721,18 @@ pub mod ffi {
         /// The ID of the remote session, reported with a completed logon.
         /// Use `get_session_id()` to retrieve it.
         SessionId = 18,
+        /// The toggle keys that are on in the session.
+        /// Use `get_keyboard_indicators()` to retrieve the `ledFlags` value.
+        KeyboardIndicators = 19,
+        /// The state of the session's Input Method Editor.
+        /// Use `get_ime_state()` and `get_ime_conversion_mode()` to retrieve it.
+        KeyboardImeStatus = 20,
+        /// The server asked for a beep.
+        /// Use `get_sound_duration()` and `get_sound_frequency()` to retrieve it.
+        PlaySound = 21,
+        /// Progress of a broker preparing the session.
+        /// Use `get_server_status_code()` to retrieve the status code.
+        ServerStatus = 22,
     }
 
     impl ActiveStageOutput {
@@ -663,6 +764,10 @@ pub mod ffi {
                 ironrdp::session::ActiveStageOutput::LogonErrors(_) => ActiveStageOutputType::LogonErrors,
                 ironrdp::session::ActiveStageOutput::SessionId(_) => ActiveStageOutputType::SessionId,
                 ironrdp::session::ActiveStageOutput::ServerRedirection(_) => ActiveStageOutputType::ServerRedirection,
+                ironrdp::session::ActiveStageOutput::KeyboardIndicators(_) => ActiveStageOutputType::KeyboardIndicators,
+                ironrdp::session::ActiveStageOutput::KeyboardImeStatus(_) => ActiveStageOutputType::KeyboardImeStatus,
+                ironrdp::session::ActiveStageOutput::PlaySound(_) => ActiveStageOutputType::PlaySound,
+                ironrdp::session::ActiveStageOutput::ServerStatus(_) => ActiveStageOutputType::ServerStatus,
             }
         }
 
@@ -741,6 +846,73 @@ pub mod ffi {
             match &self.0 {
                 ironrdp::session::ActiveStageOutput::SessionId(session_id) => Ok(*session_id),
                 _ => Err(IncorrectEnumTypeError::on_variant("SessionId")
+                    .of_enum("ActiveStageOutput")
+                    .into()),
+            }
+        }
+
+        /// The `ledFlags` of a Set Keyboard Indicators PDU: scroll lock 0x1, num lock 0x2,
+        /// caps lock 0x4 and kana lock 0x8.
+        #[diplomat::attr(auto, getter = "keyboard_indicators")]
+        pub fn get_keyboard_indicators(&self) -> Result<u16, Box<IronRdpError>> {
+            match &self.0 {
+                ironrdp::session::ActiveStageOutput::KeyboardIndicators(indicators) => Ok(indicators.bits()),
+                _ => Err(IncorrectEnumTypeError::on_variant("KeyboardIndicators")
+                    .of_enum("ActiveStageOutput")
+                    .into()),
+            }
+        }
+
+        /// `IME_STATE_CLOSED` (0) or `IME_STATE_OPEN` (1).
+        #[diplomat::attr(auto, getter = "ime_state")]
+        pub fn get_ime_state(&self) -> Result<u32, Box<IronRdpError>> {
+            match &self.0 {
+                ironrdp::session::ActiveStageOutput::KeyboardImeStatus(status) => Ok(status.ime_state),
+                _ => Err(IncorrectEnumTypeError::on_variant("KeyboardImeStatus")
+                    .of_enum("ActiveStageOutput")
+                    .into()),
+            }
+        }
+
+        /// The IME conversion mode flags (`IME_CMODE_*`).
+        #[diplomat::attr(auto, getter = "ime_conversion_mode")]
+        pub fn get_ime_conversion_mode(&self) -> Result<u32, Box<IronRdpError>> {
+            match &self.0 {
+                ironrdp::session::ActiveStageOutput::KeyboardImeStatus(status) => Ok(status.ime_conv_mode),
+                _ => Err(IncorrectEnumTypeError::on_variant("KeyboardImeStatus")
+                    .of_enum("ActiveStageOutput")
+                    .into()),
+            }
+        }
+
+        /// The beep duration in milliseconds.
+        #[diplomat::attr(auto, getter = "sound_duration")]
+        pub fn get_sound_duration(&self) -> Result<u32, Box<IronRdpError>> {
+            match &self.0 {
+                ironrdp::session::ActiveStageOutput::PlaySound(sound) => Ok(sound.duration),
+                _ => Err(IncorrectEnumTypeError::on_variant("PlaySound")
+                    .of_enum("ActiveStageOutput")
+                    .into()),
+            }
+        }
+
+        /// The beep frequency in hertz.
+        #[diplomat::attr(auto, getter = "sound_frequency")]
+        pub fn get_sound_frequency(&self) -> Result<u32, Box<IronRdpError>> {
+            match &self.0 {
+                ironrdp::session::ActiveStageOutput::PlaySound(sound) => Ok(sound.frequency),
+                _ => Err(IncorrectEnumTypeError::on_variant("PlaySound")
+                    .of_enum("ActiveStageOutput")
+                    .into()),
+            }
+        }
+
+        /// The `statusCode` of a Status Info PDU (MS-RDPBCGR 2.2.5.2).
+        #[diplomat::attr(auto, getter = "server_status_code")]
+        pub fn get_server_status_code(&self) -> Result<u32, Box<IronRdpError>> {
+            match &self.0 {
+                ironrdp::session::ActiveStageOutput::ServerStatus(status) => Ok(status.0),
+                _ => Err(IncorrectEnumTypeError::on_variant("ServerStatus")
                     .of_enum("ActiveStageOutput")
                     .into()),
             }
@@ -841,6 +1013,16 @@ pub mod ffi {
 
     #[diplomat::opaque]
     pub struct GracefulDisconnectReason(pub ironrdp::session::GracefulDisconnectReason);
+}
+
+impl Drop for ffi::ActiveStage {
+    fn drop(&mut self) {
+        if let Some(audio) = self.2.as_ref()
+            && crate::audio::stop_audio(&mut self.0, audio).is_err()
+        {
+            tracing::warn!("Failed to stop native audio while dropping active stage");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -950,5 +1132,91 @@ mod tests {
         assert_eq!(monitor.get_bottom(), 599);
         assert!(monitor.is_primary());
         assert!(monitors.next().is_none());
+    }
+
+    // oracle: spec MS-RDPBCGR §2.2.8.2.1.1 (ledFlags)
+    #[test]
+    fn active_stage_output_exposes_keyboard_indicators() {
+        use ironrdp::pdu::rdp::server_notifications::KeyboardIndicators;
+
+        let output = ActiveStageOutput(ironrdp::session::ActiveStageOutput::KeyboardIndicators(
+            KeyboardIndicators::NUM_LOCK | KeyboardIndicators::CAPS_LOCK,
+        ));
+
+        assert!(matches!(
+            output.get_enum_type(),
+            ActiveStageOutputType::KeyboardIndicators
+        ));
+        assert_eq!(output.get_keyboard_indicators().ok(), Some(0x0006));
+    }
+
+    // oracle: spec MS-RDPBCGR §2.2.8.2.2.1 (imeState, imeConvMode)
+    #[test]
+    fn active_stage_output_exposes_ime_status() {
+        use ironrdp::pdu::rdp::server_notifications::SetKeyboardImeStatusPdu;
+
+        let output = ActiveStageOutput(ironrdp::session::ActiveStageOutput::KeyboardImeStatus(
+            SetKeyboardImeStatusPdu {
+                unit_id: 0,
+                ime_state: 1,
+                ime_conv_mode: 0x19,
+            },
+        ));
+
+        assert!(matches!(
+            output.get_enum_type(),
+            ActiveStageOutputType::KeyboardImeStatus
+        ));
+        assert_eq!(output.get_ime_state().ok(), Some(1));
+        assert_eq!(output.get_ime_conversion_mode().ok(), Some(0x19));
+    }
+
+    // oracle: spec MS-RDPBCGR §2.2.9.1.1.5.1 (duration, frequency)
+    #[test]
+    fn active_stage_output_exposes_play_sound() {
+        use ironrdp::pdu::rdp::server_notifications::PlaySoundPdu;
+
+        let output = ActiveStageOutput(ironrdp::session::ActiveStageOutput::PlaySound(PlaySoundPdu {
+            duration: 250,
+            frequency: 440,
+        }));
+
+        assert!(matches!(output.get_enum_type(), ActiveStageOutputType::PlaySound));
+        assert_eq!(output.get_sound_duration().ok(), Some(250));
+        assert_eq!(output.get_sound_frequency().ok(), Some(440));
+    }
+
+    // oracle: spec MS-RDPBCGR §2.2.5.2 (statusCode)
+    #[test]
+    fn active_stage_output_exposes_server_status() {
+        use ironrdp::pdu::rdp::server_notifications::StatusCode;
+
+        let output = ActiveStageOutput(ironrdp::session::ActiveStageOutput::ServerStatus(StatusCode(0x0403)));
+
+        assert!(matches!(output.get_enum_type(), ActiveStageOutputType::ServerStatus));
+        assert_eq!(output.get_server_status_code().ok(), Some(0x0403));
+    }
+
+    // oracle: mutant guard against a notification getter reading another output; the kind comes from
+    // `From<IncorrectEnumTypeError> for Box<IronRdpError>` in ffi/src/error.rs
+    #[test]
+    fn notification_getters_reject_other_outputs() {
+        let output = ActiveStageOutput(ironrdp::session::ActiveStageOutput::ResponseFrame(vec![1]));
+
+        let kinds = [
+            ("keyboard_indicators", output.get_keyboard_indicators().err()),
+            ("ime_state", output.get_ime_state().err()),
+            ("ime_conversion_mode", output.get_ime_conversion_mode().err()),
+            ("sound_duration", output.get_sound_duration().err()),
+            ("sound_frequency", output.get_sound_frequency().err()),
+            ("server_status_code", output.get_server_status_code().err()),
+        ]
+        .map(|(getter, error)| (getter, error.map(|error| error.get_kind())));
+
+        let wrong: Vec<_> = kinds
+            .iter()
+            .filter(|(_, kind)| !matches!(kind, Some(IronRdpErrorKind::IncorrectEnumType)))
+            .collect();
+        assert!(wrong.is_empty(), "getters that accepted another output: {wrong:?}");
     }
 }

@@ -2,16 +2,27 @@ use ironrdp_connector::{Credentials, DesktopSize};
 use ironrdp_pdu::gcc;
 use ironrdp_pdu::rdp::capability_sets::{MajorPlatformType, RailSupportLevel};
 
+mod audio_playback;
 mod autodetect;
 mod credssp;
+mod credssp_auth;
 mod debug_redaction;
 mod display_data;
+mod dynamic_time_zone;
 mod early_capabilities;
+mod enhanced_remoteapp;
 mod entra;
 mod license_exchange;
+mod rdstls;
 #[cfg(feature = "remote-guard")]
 mod remote_guard;
+mod restricted_admin;
+mod server_core_data;
 
+#[expect(
+    deprecated,
+    reason = "a `Config` literal must name every field, including the deprecated one"
+)]
 fn test_config() -> ironrdp_connector::Config {
     ironrdp_connector::Config {
         desktop_size: DesktopSize {
@@ -50,6 +61,7 @@ fn test_config() -> ironrdp_connector::Config {
         autologon: false,
         enable_audio_playback: false,
         enable_audio_capture: false,
+        audio_playback_mode: None,
         license_cache: None,
         compression_type: None,
         enable_server_pointer: false,
@@ -59,6 +71,7 @@ fn test_config() -> ironrdp_connector::Config {
         rdp_version: gcc::RdpVersion::V5_PLUS,
         performance_flags: Default::default(),
         timezone_info: Default::default(),
+        dynamic_time_zone: None,
         alternate_shell: String::new(),
         work_dir: String::new(),
         remote_application_mode: false,

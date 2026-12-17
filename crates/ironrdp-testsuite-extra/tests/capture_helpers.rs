@@ -1,6 +1,120 @@
 use ironrdp_rdpsnd::pdu::{AudioFormat, WaveFormat};
 use ironrdp_rdpsnd_native::{is_pcm_capture_format, take_capture_packets};
 
+// oracle: regression #2469
+#[test]
+fn consecutive_capture_uplink_failures_warn_once_until_recovery() {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use ironrdp_core::encode_vec;
+    use ironrdp_dvc::DvcProcessor as _;
+    use ironrdp_rdpeai::client::{AudioPacketSink, RdpeaiCaptureHandler, RdpeaiClient};
+    use ironrdp_rdpeai::pdu::{FormatsPdu, OpenPdu, OpenReplyPdu, RdpeaiPdu, Version, VersionPdu, pcm_format};
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    struct Capture {
+        formats: Vec<AudioFormat>,
+        sink: Arc<Mutex<Option<AudioPacketSink>>>,
+    }
+
+    impl RdpeaiCaptureHandler for Capture {
+        fn supported_formats(&self) -> &[AudioFormat] {
+            &self.formats
+        }
+
+        fn open(&mut self, _: &AudioFormat, _: &AudioFormat, _: usize, sink: AudioPacketSink) -> i32 {
+            *self.sink.lock().unwrap() = Some(sink);
+            OpenReplyPdu::S_OK
+        }
+
+        fn set_format(&mut self, _: &AudioFormat, _: usize) -> bool {
+            true
+        }
+
+        fn close(&mut self) {
+            *self.sink.lock().unwrap() = None;
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct Warnings(Arc<Mutex<Vec<String>>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warnings {
+        fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+            struct Message(String);
+            impl tracing::field::Visit for Message {
+                fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn core::fmt::Debug) {
+                    if field.name() == "message" {
+                        self.0 = format!("{value:?}");
+                    }
+                }
+            }
+            if event.metadata().target() == "ironrdp_rdpeai::client"
+                && *event.metadata().level() == tracing::Level::WARN
+            {
+                let mut message = Message(String::new());
+                event.record(&mut message);
+                self.0.lock().unwrap().push(message.0);
+            }
+        }
+    }
+
+    let warnings = Warnings::default();
+    let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(warnings.clone()));
+    let format = pcm_format(1, 16_000, 16);
+    let sink = Arc::new(Mutex::new(None));
+    let failing = Arc::new(AtomicBool::new(true));
+    let uplink_failing = Arc::clone(&failing);
+    let mut client = RdpeaiClient::new(
+        Box::new(Capture {
+            formats: vec![format.clone()],
+            sink: Arc::clone(&sink),
+        }),
+        Box::new(move |_, _| {
+            if uplink_failing.load(Ordering::Acquire) {
+                Err(ironrdp_pdu::pdu_other_err!("capture queue full"))
+            } else {
+                Ok(())
+            }
+        }),
+    );
+    client.start(3).unwrap();
+    for pdu in [
+        RdpeaiPdu::Version(VersionPdu::new(Version::V1)),
+        RdpeaiPdu::Formats(FormatsPdu::server(vec![format.clone()])),
+    ] {
+        client.process(3, &encode_vec(&pdu).unwrap()).unwrap();
+    }
+
+    for expected in [2, 4] {
+        failing.store(true, Ordering::Release);
+        let open = RdpeaiPdu::Open(OpenPdu {
+            frames_per_packet: 2,
+            initial_format: 0,
+            capture_format: format.clone(),
+        });
+        client.process(3, &encode_vec(&open).unwrap()).unwrap();
+        for _ in 0..3 {
+            sink.lock().unwrap().as_mut().unwrap()(vec![0; 4]);
+        }
+        failing.store(false, Ordering::Release);
+        sink.lock().unwrap().as_mut().unwrap()(vec![0; 4]);
+        failing.store(true, Ordering::Release);
+        sink.lock().unwrap().as_mut().unwrap()(vec![0; 4]);
+        assert_eq!(
+            warnings
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|message| message.as_str() == "Failed to uplink AUDIO_INPUT data")
+                .count(),
+            expected
+        );
+    }
+}
+
 #[test]
 fn take_capture_packets_splits_exact_frames() {
     let mut buffer = vec![0u8; 10];
@@ -12,6 +126,20 @@ fn take_capture_packets_splits_exact_frames() {
     assert_eq!(packets[0], vec![0, 1, 2, 3]);
     assert_eq!(packets[1], vec![4, 5, 6, 7]);
     assert_eq!(buffer, vec![8, 9]);
+}
+
+// oracle: regression #2469, a 4,096-frame stereo callback with two-byte packets
+#[test]
+fn capture_callback_packets_do_not_retain_oversized_allocations() {
+    let data: Vec<u8> = (0..=250u8).cycle().take(16_385).collect();
+    let mut buffer = data.clone();
+
+    let packets = take_capture_packets(&mut buffer, 2);
+
+    assert_eq!(packets.len(), 8_192);
+    assert!(packets.iter().map(Vec::capacity).sum::<usize>() <= 2 * data.len());
+    assert!(packets.iter().flatten().copied().eq(data[..16_384].iter().copied()));
+    assert_eq!(buffer, data[16_384..]);
 }
 
 #[test]
@@ -74,18 +202,6 @@ fn extensible_non_pcm_subtype_is_rejected() {
     assert!(!is_pcm_capture_format(&fmt));
 }
 
-fn gsm() -> AudioFormat {
-    AudioFormat {
-        format: WaveFormat::GSM610,
-        n_channels: 1,
-        n_samples_per_sec: 8_000,
-        n_avg_bytes_per_sec: 1_625,
-        n_block_align: 65,
-        bits_per_sample: 0,
-        data: Some(vec![0x40, 0x01]),
-    }
-}
-
 // oracle: mutant unencodable formats offered, or PCM offered before compressed formats
 #[test]
 fn capture_offers_encodable_formats_compressed_first() {
@@ -96,7 +212,7 @@ fn capture_offers_encodable_formats_compressed_first() {
 
     let server = vec![
         pcm_format(1, 16_000, 16),
-        gsm(),
+        codec::gsm610_format(8_000),
         codec::alaw_format(1, 8_000),
         codec::ms_adpcm_format(1, 22_050, 512),
         pcm_format(2, 44_100, 8),
@@ -106,16 +222,30 @@ fn capture_offers_encodable_formats_compressed_first() {
 
     // GSM 6.10 has no encoder; every other format is offered, compressed ones before PCM.
     assert_eq!(chosen.len(), 4);
-    assert!(!chosen.contains(&gsm()));
+    assert!(!chosen.contains(&codec::gsm610_format(8_000)));
     let first_pcm = chosen.iter().position(is_pcm_capture_format).unwrap();
     assert!(chosen[..first_pcm].iter().all(|format| !is_pcm_capture_format(format)));
     assert!(chosen[first_pcm..].iter().all(is_pcm_capture_format));
     assert_eq!(first_pcm, 2);
 }
 
-// oracle: mutant capture opened with an encoder for another rate
+// oracle: mutant reject PCM above 48 kHz during native format negotiation
 #[test]
-fn capture_refuses_an_encode_format_with_other_rate_or_channels() {
+fn capture_negotiation_preserves_high_rate_and_multichannel_pcm() {
+    use ironrdp_rdpeai::client::RdpeaiCaptureHandler as _;
+    use ironrdp_rdpeai::pdu::pcm_format;
+    use ironrdp_rdpsnd_native::RdpeaiCaptureBackend;
+
+    let high_rate = pcm_format(1, 192_000, 16);
+    let multichannel = pcm_format(6, 48_000, 16);
+    let server = [high_rate, multichannel];
+
+    assert_eq!(RdpeaiCaptureBackend::new().choose_formats(&server), server);
+}
+
+// oracle: mutant accepting a capture format with no encoder.
+#[test]
+fn capture_refuses_a_format_without_an_encoder_before_opening_the_microphone() {
     use ironrdp_rdpeai::client::RdpeaiCaptureHandler as _;
     use ironrdp_rdpeai::pdu::{OpenReplyPdu, pcm_format};
     use ironrdp_rdpsnd::codec;
@@ -126,12 +256,32 @@ fn capture_refuses_an_encode_format_with_other_rate_or_channels() {
     // Refused before any device is opened.
     let result = backend.open(
         &pcm_format(1, 16_000, 16),
-        &codec::alaw_format(1, 8_000),
+        &codec::gsm610_format(8_000),
         640,
         Box::new(|_| {}),
     );
 
     assert_eq!(result, OpenReplyPdu::E_FAIL);
+}
+
+// oracle: mutant guard against the playback fallback list dropping GSM 6.10 or advertising a format it cannot decode
+#[test]
+fn playback_fallback_formats_are_decodable_and_include_gsm610() {
+    use ironrdp_rdpsnd::client::RdpsndClientHandler as _;
+    use ironrdp_rdpsnd::codec::{self, AudioDecoder};
+    use ironrdp_rdpsnd_native::cpal::RdpsndBackend;
+
+    let backend = RdpsndBackend::new();
+    let formats = backend.get_formats();
+
+    assert!(formats.contains(&codec::gsm610_format(8_000)));
+    // Opus, offered with the `opus` feature, goes to the native Opus decoder instead.
+    assert!(
+        formats
+            .iter()
+            .filter(|format| format.format != WaveFormat::OPUS)
+            .all(AudioDecoder::supports)
+    );
 }
 
 // oracle: mutant undecodable formats advertised or the server's order lost
@@ -152,9 +302,19 @@ fn playback_advertises_decodable_formats_in_server_order() {
         bits_per_sample: 16,
         data: None,
     };
+    let mp3 = AudioFormat {
+        format: WaveFormat::MPEGLAYER3,
+        n_channels: 2,
+        n_samples_per_sec: 44_100,
+        n_avg_bytes_per_sec: 16_000,
+        n_block_align: 1,
+        bits_per_sample: 0,
+        data: None,
+    };
     let server = vec![
         codec::ms_adpcm_format(2, 44_100, 2048),
-        gsm(),
+        mp3,
+        codec::gsm610_format(8_000),
         pcm.clone(),
         codec::ima_adpcm_format(1, 22_050, 512),
         codec::mulaw_format(2, 22_050),
@@ -166,6 +326,7 @@ fn playback_advertises_decodable_formats_in_server_order() {
         chosen,
         vec![
             codec::ms_adpcm_format(2, 44_100, 2048),
+            codec::gsm610_format(8_000),
             pcm,
             codec::ima_adpcm_format(1, 22_050, 512),
             codec::mulaw_format(2, 22_050),

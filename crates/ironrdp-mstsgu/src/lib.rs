@@ -3,6 +3,12 @@
 
 #[cfg(test)]
 use tokio_native_tls as _;
+// Floors for dependencies of `sspi`, which it requires too low; see `Cargo.toml`.
+#[cfg(feature = "smartcard")]
+use hickory_resolver as _;
+#[cfg(feature = "kerberos")]
+use portpicker as _;
+use time as _;
 
 #[macro_use]
 mod macros;

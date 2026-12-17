@@ -6,6 +6,37 @@ use ironrdp_testsuite_core::core_data::*;
 use ironrdp_testsuite_core::gcc::*;
 use ironrdp_testsuite_core::network_data::*;
 use ironrdp_testsuite_core::security_data::*;
+use proptest::prelude::*;
+
+// oracle: spec MS-RDPBCGR 2.2.1.3.4.1, the name is null-terminated; msrdc was seen sending
+// `rail\0\02\0`, which then matched no static channel, so RemoteApp never started.
+#[test]
+fn channel_names_ignore_bytes_after_the_null_terminator() {
+    let mut buffer = vec![0x01, 0x00, 0x00, 0x00];
+    buffer.extend_from_slice(b"rail\0\x002\0");
+    buffer.extend_from_slice(&[0x00, 0x00, 0x80, 0xc0]);
+    let data = decode::<ClientNetworkData>(&buffer).unwrap();
+    let name = &data.channels[0].name;
+    assert_eq!(*name, ChannelName::from_static(b"rail\0\0\0\0"));
+    assert_eq!(name.as_bytes(), b"rail\0\0\0\0");
+}
+
+// oracle: mutant building a channel name from a string without clearing what follows an embedded
+// null, which then changes on the wire and no longer equals itself once decoded.
+#[test]
+fn channel_name_from_a_string_with_an_embedded_null_survives_the_wire() {
+    let name = ChannelName::from_utf8("rail\0x").unwrap();
+    assert_eq!(name, ChannelName::from_static(b"rail\0\0\0\0"));
+
+    let data = ClientNetworkData {
+        channels: vec![ChannelDef {
+            name: name.clone(),
+            options: ChannelOptions::INITIALIZED,
+        }],
+    };
+    let decoded = decode::<ClientNetworkData>(&encode_vec(&data).unwrap()).unwrap();
+    assert_eq!(decoded.channels[0].name, name);
+}
 
 #[test]
 fn from_buffer_correctly_parses_client_gcc_blocks_without_optional_data_blocks() {
@@ -392,6 +423,77 @@ fn buffer_length_is_correct_for_client_core_data_with_all_optional_fields() {
     let len = data.size();
 
     assert_eq!(expected_buffer_len, len);
+}
+
+const CLIENT_NAME_OFFSET: usize = 4 /* version */
+    + 2 /* desktopWidth */
+    + 2 /* desktopHeight */
+    + 2 /* colorDepth */
+    + 2 /* SASSequence */
+    + 4 /* keyboardLayout */
+    + 4 /* clientBuild */;
+const CLIENT_NAME_UNITS: usize = 15;
+const IME_FILE_NAME_OFFSET: usize = CLIENT_NAME_OFFSET
+    + 32 /* clientName */
+    + 4 /* keyboardType */
+    + 4 /* keyboardSubType */
+    + 4 /* keyboardFunctionKey */;
+const IME_FILE_NAME_UNITS: usize = 31;
+
+/// The last UTF-16 unit a name field keeps, before its terminator.
+fn last_name_unit(buffer: &[u8], offset: usize, units: usize) -> u16 {
+    let at = offset + (units - 1) * 2;
+    u16::from_le_bytes([buffer[at], buffer[at + 1]])
+}
+
+/// What a field keeps of `value`: its first `units` UTF-16 units, minus a high surrogate the cut leaves unpaired.
+fn kept(value: &str, units: usize) -> String {
+    let mut kept: Vec<u16> = value.encode_utf16().take(units).collect();
+    if matches!(kept.last(), Some(0xD800..=0xDBFF)) {
+        kept.pop();
+    }
+    String::from_utf16(&kept).unwrap()
+}
+
+/// Names mixing one- and two-unit characters, long enough to be cut by either field.
+fn names() -> impl Strategy<Value = String> {
+    "[A-Za-z\u{E9}\u{4E2D}\u{1F600}\u{1F4A9}]{0,40}"
+}
+
+#[test]
+fn names_are_not_cut_inside_a_surrogate_pair() {
+    // oracle: spec MS-RDPBCGR §2.2.1.3.2 (clientName keeps 15 UTF-16 units, imeFileName 31)
+    // oracle: spec RFC 2781 §2.2 (a high surrogate must be followed by a low one)
+    let mut data = CLIENT_CORE_DATA_WITHOUT_OPTIONAL_FIELDS.clone();
+    data.client_name = format!("{}\u{1F600}", "A".repeat(14));
+    data.ime_file_name = format!("{}\u{1F600}", "B".repeat(30));
+
+    let buffer = encode_vec(&data).unwrap();
+    assert_eq!(last_name_unit(&buffer, CLIENT_NAME_OFFSET, CLIENT_NAME_UNITS), 0);
+    assert_eq!(last_name_unit(&buffer, IME_FILE_NAME_OFFSET, IME_FILE_NAME_UNITS), 0);
+    let decoded: ClientCoreData = decode(buffer.as_slice()).unwrap();
+
+    assert_eq!("A".repeat(14), decoded.client_name);
+    assert_eq!("B".repeat(30), decoded.ime_file_name);
+}
+
+// oracle: reference str::encode_utf16 models the cut at 15 and 31 units (MS-RDPBCGR §2.2.1.3.2)
+// oracle: spec RFC 2781 §2.2 (no field ends in an unpaired high surrogate)
+proptest! {
+    #[test]
+    fn names_keep_their_longest_well_formed_prefix((client_name, ime_file_name) in (names(), names())) {
+        let mut data = CLIENT_CORE_DATA_WITHOUT_OPTIONAL_FIELDS.clone();
+        data.client_name = client_name.clone();
+        data.ime_file_name = ime_file_name.clone();
+
+        let buffer = encode_vec(&data).unwrap();
+        prop_assert!(!(0xD800..=0xDBFF).contains(&last_name_unit(&buffer, CLIENT_NAME_OFFSET, CLIENT_NAME_UNITS)));
+        prop_assert!(!(0xD800..=0xDBFF).contains(&last_name_unit(&buffer, IME_FILE_NAME_OFFSET, IME_FILE_NAME_UNITS)));
+        let decoded: ClientCoreData = decode(buffer.as_slice()).unwrap();
+
+        prop_assert_eq!(decoded.client_name, kept(&client_name, CLIENT_NAME_UNITS));
+        prop_assert_eq!(decoded.ime_file_name, kept(&ime_file_name, IME_FILE_NAME_UNITS));
+    }
 }
 
 #[test]
@@ -1043,6 +1145,14 @@ fn from_buffer_correctly_parses_conference_create_response() {
     assert_eq!(*CONFERENCE_CREATE_RESPONSE, decode(buffer.as_slice()).unwrap());
 }
 
+// oracle: spec MS-RDPBCGR §4.1.4 (ConferenceCreateResponse::nodeID = 0x760a + 1001 = 30218 + 1001 = 31219)
+#[test]
+fn decoded_conference_create_response_reports_its_node_id() {
+    let response: ConferenceCreateResponse = decode(CONFERENCE_CREATE_RESPONSE_BUFFER.as_slice()).unwrap();
+
+    assert_eq!(response.user_id(), 31219);
+}
+
 #[test]
 fn to_buffer_correctly_serializes_conference_create_response() {
     let data = CONFERENCE_CREATE_RESPONSE.clone();
@@ -1095,4 +1205,146 @@ fn client_core_data_with_unpaired_optional_fields_is_rejected() {
             );
         }
     }
+}
+
+fn read_per_length(buf: &[u8]) -> (usize, usize) {
+    if buf[0] & 0x80 != 0 {
+        let len = (usize::from(buf[0] & !0x80) << 8) | usize::from(buf[1]);
+        (len, 2)
+    } else {
+        (usize::from(buf[0]), 1)
+    }
+}
+
+fn minimal_client_gcc_blocks() -> ClientGccBlocks {
+    let mut blocks = CLIENT_GCC_WITHOUT_OPTIONAL_FIELDS.clone();
+    blocks.network = None;
+    blocks
+}
+
+// oracle: spec MS-RDPBCGR §2.2.1.3, §3.3.5.3.3; ITU-T T.124 §8.7, §9.5, §9.6
+// oracle: property round-trip
+#[rstest::rstest]
+#[case::minimal(minimal_client_gcc_blocks())]
+#[case::without_optional_fields(CLIENT_GCC_WITHOUT_OPTIONAL_FIELDS.clone())]
+#[case::with_cluster(CLIENT_GCC_WITH_CLUSTER_OPTIONAL_FIELD.clone())]
+#[case::with_all_optional_fields(CLIENT_GCC_WITH_ALL_OPTIONAL_FIELDS.clone())]
+fn conference_create_request_connect_pdu_length_matches_encoded_payload(#[case] blocks: ClientGccBlocks) {
+    let user_data_expected_len = blocks.size();
+    let request = ConferenceCreateRequest::new(blocks).unwrap();
+    let encoded = encode_vec(&request).unwrap();
+
+    assert_eq!(encoded.len(), request.size());
+    // Offset 0..7 holds ConnectData::Key choice (1 byte) and T.124 OID (6 bytes).
+    assert_eq!(&encoded[..7], &[0x00, 0x05, 0x00, 0x14, 0x7c, 0x00, 0x01]);
+
+    let (connect_pdu_len, connect_pdu_len_size) = read_per_length(&encoded[7..]);
+    let connect_pdu_payload = &encoded[7 + connect_pdu_len_size..];
+    assert_eq!(connect_pdu_len, connect_pdu_payload.len());
+
+    // First 12 bytes of connectPDU payload are fixed GCC headers ending with "Duca".
+    assert_eq!(
+        &connect_pdu_payload[..12],
+        &[0x00, 0x08, 0x00, 0x10, 0x00, 0x01, 0xc0, 0x00, 0x44, 0x75, 0x63, 0x61]
+    );
+
+    let (user_data_len, user_data_len_size) = read_per_length(&connect_pdu_payload[12..]);
+    assert_eq!(user_data_len, user_data_expected_len);
+    assert_eq!(connect_pdu_len, 12 + user_data_len_size + user_data_len);
+
+    let decoded: ConferenceCreateRequest = decode(&encoded).unwrap();
+    assert_eq!(decoded, request);
+}
+
+// oracle: regression #2684 (WALLIX Bastion / Redemption rejects 286-byte userData when connectPDU announces 298 instead of 300)
+// oracle: spec MS-RDPBCGR §2.2.1.3, §3.3.5.3.3
+#[test]
+fn conference_create_request_wallix_286_byte_user_data_announces_300_byte_connect_pdu() {
+    // Core (4 + 128 + 2 = 134) + security (4 + 8 = 12) + network (4 + 4 + 11 * 12 = 140) = 286.
+    let mut blocks = CLIENT_GCC_WITHOUT_OPTIONAL_FIELDS.clone();
+    blocks.core.optional_data = ClientCoreOptionalData {
+        post_beta2_color_depth: Some(ColorDepth::Bpp8),
+        ..ClientCoreOptionalData::default()
+    };
+    blocks.network = Some(ClientNetworkData {
+        channels: vec![
+            ChannelDef {
+                name: ChannelName::from_static(b"rdpdr\0\0\0"),
+                options: ChannelOptions::INITIALIZED,
+            };
+            11
+        ],
+    });
+    assert_eq!(blocks.size(), 286);
+
+    let request = ConferenceCreateRequest::new(blocks).unwrap();
+    let encoded = encode_vec(&request).unwrap();
+
+    assert_eq!(encoded.len(), request.size());
+    // ConnectData::connectPDU PER length encodes 300 (12 + 2 + 286) as 0x81 0x2c.
+    assert_eq!(&encoded[7..9], &[0x81, 0x2c]);
+    assert_eq!(read_per_length(&encoded[7..]), (300, 2));
+    assert_eq!(encoded.len() - 9, 300);
+    assert_eq!(read_per_length(&encoded[21..]), (286, 2));
+}
+
+// oracle: regression #2684 (older IronRDP clients wrote 0x81 0x28 = 296 instead of 0x81 0x2a = 298; decoding must remain tolerant)
+#[test]
+fn conference_create_request_decodes_legacy_short_connect_pdu_length() {
+    let mut legacy = CONFERENCE_CREATE_REQUEST_BUFFER;
+    legacy[7] = 0x81;
+    legacy[8] = 0x28;
+
+    let decoded: ConferenceCreateRequest = decode(legacy.as_slice()).unwrap();
+    assert_eq!(decoded, *CONFERENCE_CREATE_REQUEST);
+}
+
+// oracle: mutant leaving the old `gcc_blocks.size() <= u16::MAX - 12` invariant
+// in `ConferenceCreateRequest::new` accepts 65522-byte blocks whose encoded connectPDU
+// length is 65536 (> u16::MAX), causing `ConferenceCreateRequest::size()` to panic.
+#[test]
+fn conference_create_request_rejects_gcc_blocks_exceeding_u16_connect_pdu_length() {
+    let mut blocks = CLIENT_GCC_WITHOUT_OPTIONAL_FIELDS.clone();
+    blocks.core.optional_data = ClientCoreOptionalData {
+        post_beta2_color_depth: Some(ColorDepth::Bpp8),
+        client_product_id: Some(1),
+        serial_number: Some(0),
+        ..ClientCoreOptionalData::default()
+    };
+    blocks.network = Some(ClientNetworkData {
+        channels: vec![
+            ChannelDef {
+                name: ChannelName::from_static(b"rdpdr\0\0\0"),
+                options: ChannelOptions::INITIALIZED,
+            };
+            5444
+        ],
+    });
+    blocks.monitor = Some(ClientMonitorData {
+        monitors: vec![Monitor {
+            left: 0,
+            top: 0,
+            right: 1919,
+            bottom: 1079,
+            flags: MonitorFlags::PRIMARY,
+        }],
+    });
+    // Core (140) + security (12) + network (65336) + monitor (32) = 65520 -> connectPDU = 65534 <= u16::MAX.
+    assert_eq!(blocks.size(), 65520);
+    let ok_request = ConferenceCreateRequest::new(blocks.clone()).unwrap();
+    let expected_size = 1 /* ConnectData::Key choice */
+        + 6 /* T.124 OID */
+        + 2 /* ConnectData::connectPDU PER length */
+        + 12 /* ConnectGCCPDU header through H.221 key */
+        + 2 /* UserData PER length */
+        + 65520; /* UserData blocks */
+    assert_eq!(ok_request.size(), expected_size);
+
+    // Adding high_color_depth (+2 bytes) yields 65522 -> connectPDU = 65536 > u16::MAX.
+    blocks.core.optional_data.high_color_depth = Some(HighColorDepth::Bpp24);
+    assert_eq!(blocks.size(), 65522);
+    let Err(err) = ConferenceCreateRequest::new(blocks) else {
+        panic!("expected InvalidField error when connectPDU length exceeds u16::MAX");
+    };
+    assert!(matches!(err.kind(), DecodeErrorKind::InvalidField { .. }));
 }

@@ -13,42 +13,53 @@ keywords.workspace = true
 categories.workspace = true
 
 [features]
-# TLS backend, forwarded to ironrdp-client. Defaults to `rustls` (aws-lc-rs) to
-# preserve the previous always-on behavior for standalone consumers; a downstream
-# that wants a C-free build depends on this crate with `default-features = false`
-# and selects `rustls-rustcrypto` (or `native-tls`) instead.
-default = ["rustls"]
+# TLS backend, forwarded to ironrdp-client. Defaults to `rustls` (aws-lc-rs) and
+# gateway smart-card sign-in to preserve the previous always-on behavior for standalone
+# consumers; a downstream that wants a C-free build depends on this crate with
+# `default-features = false` and selects `rustls-rustcrypto` (or `native-tls`) instead.
+default = ["rustls", "gateway-smartcard"]
 rustls = ["ironrdp-client/rustls"]
 rustls-rustcrypto = ["ironrdp-client/rustls-rustcrypto"]
 native-tls = ["ironrdp-client/native-tls"]
+# Smart-card sign-in at an HTTP RD Gateway, which needs a C toolchain (see ironrdp-client).
+gateway-smartcard = ["ironrdp-client/gateway-smartcard"]
 remote-guard = ["ironrdp-client/remote-guard"]
+# Teams media optimization for sessions whose `ironrdp_teams` property asks for it, with the call video drawn into
+# the frames the daemon serves.
+teams = [
+    "ironrdp-client/teams-webrtc-audio",
+    "ironrdp-client/teams-webview",
+    "ironrdp-client/teams-slimcore",
+]
 
 [dependencies]
 # The TLS backend is chosen through this crate's own features, not hardcoded here.
-ironrdp-client = { path = "../ironrdp-client", version = "0.1", features = ["dvc-pipe-proxy", "rdpdr", "smartcard", "vmconnect", "gateway", "entra-auth", "clipboard", "video"] } # public
-ironrdp-cfg = { path = "../ironrdp-cfg", version = "0.3" }
+ironrdp-client = { path = "../ironrdp-client", version = "0.2", features = ["dvc-pipe-proxy", "rdpdr", "smartcard", "vmconnect", "gateway", "entra-auth", "clipboard", "video"] } # public
+ironrdp-cfg = { path = "../ironrdp-cfg", version = "0.4" }
 ironrdp-cliprdr = { path = "../ironrdp-cliprdr", version = "0.9" }
 ironrdp-cliprdr-format = { path = "../ironrdp-cliprdr-format", version = "0.3" }
 ironrdp-input = { path = "../ironrdp-input", version = "0.9" }
 ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.11" }
+ironrdp-egfx = { path = "../ironrdp-egfx", version = "0.5" }
 ironrdp-propertyset = { path = "../ironrdp-propertyset", version = "0.1" } # public
-ironrdp-rpc = { path = "../ironrdp-rpc", version = "0.2" } # public
+ironrdp-rpc = { path = "../ironrdp-rpc", version = "0.3" } # public
 ironrdp-tls = { path = "../ironrdp-tls", version = "0.3" }
 anyhow = "1"
-now-client = "0.1.0" # public
+now-client = "0.2.0" # public
 png = "0.18"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "macros", "io-util", "time", "signal"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3.16", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4"] }
 whoami = "2.1"
-ironrdp-rail = { version = "0.3.0", path = "../ironrdp-rail" }
+ironrdp-rail = { version = "0.3.1", path = "../ironrdp-rail" }
 sha2 = "0.10"
 # `NowClientConfig::client_capset` takes `now_proto_pdu::NowChannelCapsetMsg`, which `now-client` does not re-export.
-now-proto-pdu = "0.4"
+now-proto-pdu = "0.5"
 
 [dev-dependencies]
 ironrdp-connector = { path = "../ironrdp-connector" }
+ironrdp-graphics = { path = "../ironrdp-graphics" }
 ironrdp-session = { path = "../ironrdp-session" }
 tokio = { version = "1", features = ["test-util"] }
 
@@ -57,7 +68,7 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 # WebAuthn redirection is Windows-only (webauthn.dll / WebAuthN* APIs).
-ironrdp-client = { path = "../ironrdp-client", version = "0.1", features = ["camera", "webauthn"] }
+ironrdp-client = { path = "../ironrdp-client", version = "0.2", features = ["camera", "webauthn", "wslg"] }
 ironrdp-rdpdr-native = { path = "../ironrdp-rdpdr-native", version = "0.9" }
 
 [lints]
