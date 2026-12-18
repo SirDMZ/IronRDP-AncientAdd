@@ -5,6 +5,7 @@ use core::fmt;
 use core::net::IpAddr;
 use core::pin::Pin;
 use core::task::{Context, Poll};
+use core::time::Duration;
 use std::collections::BTreeMap;
 
 use futures_util::stream::{SplitSink, SplitStream};
@@ -15,7 +16,7 @@ use http_body_util::{BodyExt as _, Empty};
 use hyper::body::{Bytes, Incoming};
 use ironrdp_core::{Decode as _, ReadCursor};
 use ironrdp_tls::{CertificateValidation, CertificateValidationCallback};
-use log::error;
+use log::{debug, error};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
@@ -42,6 +43,8 @@ const MAX_AUTH_RESPONSE_SIZE: usize = 16 * 1024;
 const MAX_PACKET_SIZE: usize = 16 * 1024 * 1024;
 const MAX_PROXY_RESPONSE_SIZE: usize = 16 * 1024;
 const OUT_SEED_SIZE: usize = 10;
+/// How long a finished OUT connection waits for the gateway to close it before it is dropped.
+const OUT_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 const PACKET_HEADER_SIZE: usize = 2 /* type */ + 2 /* reserved */ + 4 /* length */;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -925,11 +928,16 @@ where
             ))
         }
         http::StatusCode::OK => {
+            let gateway_closes = response_closes_connection(&response);
             let mut out_body = response.into_body();
             let out_buf = skip_out_seed(&mut out_body).await?;
             drop(out_sender);
             let out_conn = tokio::spawn(async move {
-                let _ = out_conn_jh.await;
+                if let Ok(Some(parts)) = out_conn_jh.await
+                    && gateway_closes
+                {
+                    read_to_close(parts.io.into_inner()).await;
+                }
             });
             let io = open_in_channel(
                 open_in_stream().await?,
@@ -1292,6 +1300,39 @@ async fn skip_out_seed(body: &mut Incoming) -> Result<Vec<u8>, Error> {
         }
     }
     Ok(Vec::new())
+}
+
+/// Whether the gateway closes the connection after `response` ([RFC 9112 §9.3]).
+///
+/// [RFC 9112 §9.3]: https://www.rfc-editor.org/rfc/rfc9112#section-9.3
+fn response_closes_connection<B>(response: &http::Response<B>) -> bool {
+    let has_option = |option: &str| {
+        response
+            .headers()
+            .get_all(hyper::header::CONNECTION)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(','))
+            .any(|token| token.trim().eq_ignore_ascii_case(option))
+    };
+    has_option("close") || (response.version() == http::Version::HTTP_10 && !has_option("keep-alive"))
+}
+
+/// Reads a finished OUT connection that the gateway closes until it does, then drops it.
+///
+/// A gateway that closes the connection after the OUT response sends a TLS close_notify first.
+/// Neither hyper nor the TLS backend reads it once the response is complete, and closing a socket with unread data
+/// makes the operating system reset the connection instead of closing it.
+/// A connection the gateway keeps open has nothing left to read, so it is dropped at once.
+async fn read_to_close(mut stream: GatewayStream) {
+    let mut buf = [0u8; 1024];
+    let closed = tokio::time::timeout(OUT_CLOSE_TIMEOUT, async {
+        while matches!(stream.read(&mut buf).await, Ok(len) if len > 0) {}
+    })
+    .await;
+    if closed.is_err() {
+        debug!("RD Gateway kept the OUT connection open after its response; dropping it");
+    }
 }
 
 async fn drain_response_body(mut body: Incoming, context: &'static str) -> Result<(), Error> {

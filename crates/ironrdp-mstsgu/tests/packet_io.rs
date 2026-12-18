@@ -17,6 +17,7 @@ use hyper_util::rt::TokioIo;
 use ironrdp_mstsgu::test_support::GatewayTransport;
 use ironrdp_mstsgu::{GwClient, GwConnectTarget};
 use ironrdp_tls::{CertificateValidation, CertificateValidationCallback};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::oneshot;
 use tokio_native_tls::TlsAcceptor;
 use tokio_native_tls::native_tls::{Identity, TlsAcceptor as NativeTlsAcceptor};
@@ -423,6 +424,101 @@ async fn dual_http_close_reports_final_in_status() {
     assert!(error.contains("unexpected http status 403"));
 
     out_server.await.expect("OUT task");
+    in_server.await.expect("IN task");
+}
+
+// oracle: regression a gateway that closed the OUT connection after its response, whose TLS close_notify the client left unread, so the operating system reset the connection instead of closing it
+#[tokio::test]
+async fn dual_http_reads_a_closed_out_connection_to_its_end() {
+    // A pipe smaller than the bytes after the response, so writing them completes only if the client reads them.
+    let (out_client, mut out_server) = tokio::io::duplex(64);
+    let (in_client, in_server) = tokio::io::duplex(4096);
+
+    let out_server = tokio::spawn(async move {
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(out_server.read_u8().await.expect("read OUT request"));
+        }
+        assert!(head.starts_with(b"RDG_OUT_DATA "));
+        out_server
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\nconnection: close\r\n\r\n0123456789")
+            .await
+            .expect("write OUT response");
+        // Stands in for the TLS close_notify that follows a response on a connection the gateway closes.
+        out_server
+            .write_all(&[0x15; 1024])
+            .await
+            .expect("the client reads past the end of the OUT response");
+        out_server.shutdown().await.expect("close the OUT stream");
+        let mut rest = Vec::new();
+        out_server
+            .read_to_end(&mut rest)
+            .await
+            .expect("wait for the client to close");
+    });
+
+    let in_server = tokio::spawn(async move {
+        let service = service_fn(|request: Request<hyper::body::Incoming>| async move {
+            assert_eq!(request.method(), "RDG_IN_DATA");
+            request.into_body().collect().await.expect("drain IN request");
+            Ok::<_, Infallible>(response(StatusCode::OK, &[], Bytes::new()))
+        });
+        http1::Builder::new()
+            .serve_connection(TokioIo::new(in_server), service)
+            .await
+            .expect("serve IN");
+    });
+
+    let mut transport = GatewayTransport::connect(out_client, in_client).await.expect("connect");
+    transport.close().await.expect("close");
+    drop(transport);
+
+    out_server.await.expect("OUT task");
+    in_server.await.expect("IN task");
+}
+
+// oracle: contract `read_to_close` docs (a connection the gateway keeps open has nothing left to read and is dropped at once)
+#[tokio::test(start_paused = true)]
+async fn dual_http_drops_a_kept_alive_out_connection_at_once() {
+    let (out_client, out_server) = tokio::io::duplex(4096);
+    let (in_client, in_server) = tokio::io::duplex(4096);
+
+    // Without `Connection: close`, the OUT connection stays open after the response.
+    let out_server = tokio::spawn(async move {
+        let service = service_fn(|request: Request<hyper::body::Incoming>| async move {
+            assert_eq!(request.method(), "RDG_OUT_DATA");
+            Ok::<_, Infallible>(response(StatusCode::OK, &[], Bytes::from_static(b"0123456789")))
+        });
+        http1::Builder::new()
+            .serve_connection(TokioIo::new(out_server), service)
+            .await
+            .expect("serve OUT");
+    });
+
+    let in_server = tokio::spawn(async move {
+        let service = service_fn(|request: Request<hyper::body::Incoming>| async move {
+            assert_eq!(request.method(), "RDG_IN_DATA");
+            request.into_body().collect().await.expect("drain IN request");
+            Ok::<_, Infallible>(response(StatusCode::OK, &[], Bytes::new()))
+        });
+        http1::Builder::new()
+            .serve_connection(TokioIo::new(in_server), service)
+            .await
+            .expect("serve IN");
+    });
+
+    let mut transport = GatewayTransport::connect(out_client, in_client).await.expect("connect");
+    transport.close().await.expect("close");
+    drop(transport);
+
+    // The clock is paused, so waiting on any timer before the client closes would advance it.
+    let start = tokio::time::Instant::now();
+    out_server.await.expect("OUT task");
+    assert!(
+        start.elapsed().is_zero(),
+        "the client waited {:?} to close",
+        start.elapsed()
+    );
     in_server.await.expect("IN task");
 }
 
