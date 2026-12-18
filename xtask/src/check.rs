@@ -360,6 +360,17 @@ pub fn tests_compile(sh: &Shell) -> anyhow::Result<()> {
         "{CARGO} test -p ironrdp-mstsgu --test tcp_options --features rustls,test-support --locked --no-run"
     )
     .run()?;
+    // Every test target, including those that only build with `test-support` and a TLS backend.
+    cmd!(
+        sh,
+        "{CARGO} test -p ironrdp-mstsgu --features native-tls,test-support --locked --no-run"
+    )
+    .run()?;
+    cmd!(
+        sh,
+        "{CARGO} test -p ironrdp-mstsgu --features rustls,test-support --locked --no-run"
+    )
+    .run()?;
     cmd!(
         sh,
         "{CARGO} test -p ironrdp-mstsgu --test http_auth --features native-tls,smartcard --locked --no-run"
@@ -480,6 +491,17 @@ pub fn tests_run_package_variants(sh: &Shell) -> anyhow::Result<()> {
     cmd!(
         sh,
         "{CARGO} test -p ironrdp-mstsgu --test tcp_options --features rustls,test-support --locked"
+    )
+    .run()?;
+    // Every test target, including those that only build with `test-support` and a TLS backend.
+    cmd!(
+        sh,
+        "{CARGO} test -p ironrdp-mstsgu --features native-tls,test-support --locked"
+    )
+    .run()?;
+    cmd!(
+        sh,
+        "{CARGO} test -p ironrdp-mstsgu --features rustls,test-support --locked"
     )
     .run()?;
     cmd!(
