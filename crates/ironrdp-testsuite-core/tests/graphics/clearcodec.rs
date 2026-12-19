@@ -1,5 +1,5 @@
 use ironrdp_core::ReadCursor;
-use ironrdp_graphics::clearcodec::{ClearCodecDecoder, ClearCodecEncoder};
+use ironrdp_graphics::clearcodec::{ClearCodecDecoder, ClearCodecEncoder, GlyphCache, GlyphEntry};
 use ironrdp_pdu::codecs::clearcodec::{
     ClearCodecBitmapStream, FLAG_CACHE_RESET, FLAG_GLYPH_HIT, FLAG_GLYPH_INDEX, RgbRunSegment, encode_residual_layer,
 };
@@ -333,6 +333,114 @@ fn glyph_cache_overwrite_at_same_index() {
     stream3.extend_from_slice(&0u16.to_le_bytes());
     let result = dec.decode(&stream3, 1, 1).unwrap();
     assert_eq!(result[0], 0xFF); // blue channel
+}
+
+/// A stream that hits the glyph at `glyph_index`.
+fn glyph_hit(glyph_index: u16) -> Vec<u8> {
+    let mut stream = vec![FLAG_GLYPH_INDEX | FLAG_GLYPH_HIT, 0x01];
+    stream.extend_from_slice(&glyph_index.to_le_bytes());
+    stream
+}
+
+/// A glyph entry of `len` bytes, for exercising the cache's memory budget.
+fn glyph_entry(len: usize) -> GlyphEntry {
+    GlyphEntry {
+        width: 1,
+        height: 1,
+        pixels: vec![0xAB; len],
+    }
+}
+
+// oracle: reference FreeRDP/FreeRDP@113a36df:libfreerdp/codec/clear.c (clear_decompress_glyph_data caches a FLAG_GLYPH_INDEX bitmap of up to 1024 * 1024 pixels)
+#[test]
+fn glyph_larger_than_1024_pixels_is_cached() {
+    let mut dec = ClearCodecDecoder::new();
+    // 40x40 is 1600 pixels, the size of a taskbar icon.
+    let residual = make_solid_residual(10, 20, 30, 1600);
+    dec.decode(&make_residual_stream(0, FLAG_GLYPH_INDEX, Some(7), &residual), 40, 40)
+        .unwrap();
+
+    let hit = dec.decode(&glyph_hit(7), 40, 40).unwrap();
+
+    assert_eq!(hit, solid_bgra(10, 20, 30, 1600));
+}
+
+// oracle: reference FreeRDP/FreeRDP@113a36df:libfreerdp/codec/clear.c (clear_decompress_glyph_data refuses a FLAG_GLYPH_INDEX bitmap larger than 1024 * 1024 pixels)
+#[test]
+fn glyph_larger_than_1024_by_1024_pixels_is_not_cached() {
+    let mut dec = ClearCodecDecoder::new();
+    let residual = make_solid_residual(10, 20, 30, 1025 * 1024);
+    let _ = dec.decode(
+        &make_residual_stream(0, FLAG_GLYPH_INDEX, Some(7), &residual),
+        1025,
+        1024,
+    );
+
+    assert!(dec.decode(&glyph_hit(7), 1025, 1024).is_err());
+}
+
+// oracle: spec MS-RDPEGFX §2.2.4.1 (without CLEARCODEC_FLAG_GLYPH_HIT, the glyph data is present in the compositePayload field)
+#[test]
+fn glyph_store_without_composite_payload_is_rejected() {
+    let mut dec = ClearCodecDecoder::new();
+    let mut stream = vec![FLAG_GLYPH_INDEX, 0x00];
+    stream.extend_from_slice(&9u16.to_le_bytes());
+
+    assert!(dec.decode(&stream, 4, 4).is_err());
+}
+
+// oracle: contract `ClearCodecDecoder::decode` docs (a glyph store empties its slot first, so a failed store leaves no glyph for a later hit)
+#[test]
+fn failed_glyph_store_empties_its_slot() {
+    let mut dec = ClearCodecDecoder::new();
+    let residual = make_solid_residual(10, 20, 30, 4);
+    dec.decode(&make_residual_stream(0, FLAG_GLYPH_INDEX, Some(9), &residual), 2, 2)
+        .unwrap();
+    let mut store_without_payload = vec![FLAG_GLYPH_INDEX, 0x01];
+    store_without_payload.extend_from_slice(&9u16.to_le_bytes());
+    let _ = dec.decode(&store_without_payload, 2, 2);
+
+    assert!(
+        dec.decode(&glyph_hit(9), 2, 2).is_err(),
+        "the older glyph must not be painted"
+    );
+}
+
+// oracle: contract `GlyphCache::store` docs (a glyph that does not fit the remaining budget is refused)
+#[test]
+fn glyph_cache_refuses_a_glyph_over_its_budget() {
+    let mut cache = GlyphCache::with_budget(8);
+    assert!(cache.store(0, glyph_entry(4)));
+    assert!(
+        cache.store(1, glyph_entry(4)),
+        "a glyph that exactly fills the budget is stored"
+    );
+
+    assert!(!cache.store(2, glyph_entry(4)));
+    assert!(cache.get(2).is_none());
+}
+
+// oracle: contract `GlyphCache::store` docs (a refused store leaves the slot empty instead of keeping the glyph it held)
+#[test]
+fn refused_glyph_store_empties_its_slot() {
+    let mut cache = GlyphCache::with_budget(8);
+    assert!(cache.store(0, glyph_entry(4)));
+    assert!(cache.store(1, glyph_entry(4)));
+
+    // Slot 0's 4 bytes are released, but 8 more do not fit beside slot 1's 4.
+    assert!(!cache.store(0, glyph_entry(8)));
+    assert!(cache.get(0).is_none());
+}
+
+// oracle: contract `GlyphCache` docs (the budget bounds the bytes the cache holds, so replaced and reset glyphs no longer count)
+#[test]
+fn replaced_and_reset_glyphs_release_their_budget() {
+    let mut cache = GlyphCache::with_budget(8);
+    assert!(cache.store(0, glyph_entry(8)));
+    assert!(cache.store(0, glyph_entry(8)), "replacing a glyph releases its bytes");
+
+    cache.reset();
+    assert!(cache.store(1, glyph_entry(8)), "a reset releases every glyph's bytes");
 }
 
 #[test]

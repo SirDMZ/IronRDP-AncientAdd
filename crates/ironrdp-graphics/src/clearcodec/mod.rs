@@ -7,11 +7,19 @@
 mod glyph_cache;
 mod vbar_cache;
 
-pub use self::glyph_cache::{GLYPH_CACHE_SIZE, GlyphCache, GlyphEntry};
+pub use self::glyph_cache::{GLYPH_CACHE_BUDGET, GLYPH_CACHE_SIZE, GlyphCache, GlyphEntry};
 pub use self::vbar_cache::{FullVBar, ShortVBar, VBarCache};
 
 /// Glyph cache size as u16 for index arithmetic. GLYPH_CACHE_SIZE=4000 fits in u16.
 const GLYPH_CACHE_WRAP: u16 = 4_000;
+
+/// Largest bitmap, in pixels, that the decoder keeps in the glyph cache.
+///
+/// [\[MS-RDPEGFX\] 2.2.4.1] "CLEARCODEC_BITMAP_STREAM" limits FLAG_GLYPH_INDEX to an area of "1024 square pixels".
+/// Windows caches and reuses larger glyphs, such as taskbar icons, so the decoder reads the limit as 1024 x 1024 pixels, as FreeRDP does.
+///
+/// [\[MS-RDPEGFX\] 2.2.4.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/f6c8a114-eaba-489f-9626-f41ad27a19b1
+const MAX_GLYPH_PIXELS: usize = 1024 * 1024;
 
 use ironrdp_core::{DecodeResult, ReadCursor, invalid_field_err};
 use ironrdp_pdu::codecs::clearcodec::{
@@ -44,9 +52,13 @@ impl ClearCodecDecoder {
     ///
     /// **Alpha contract:** ClearCodec is lossless on the three color channels
     /// (B, G, R) per MS-RDPEGFX 2.2.4.1. The wire format does not transmit
-    /// alpha. Every painted pixel is opaque. Pixels untouched by all layers
-    /// remain zero-initialized. Callers that need to preserve alpha across
-    /// the network must transport it separately.
+    /// alpha, except in an NSCodec subcodec region with an alpha plane, which
+    /// carries that plane's alpha. Every other painted pixel is opaque. Pixels
+    /// untouched by all layers remain zero-initialized. Callers that need to
+    /// preserve alpha across the network must transport it separately.
+    ///
+    /// A stream with FLAG_GLYPH_INDEX and no FLAG_GLYPH_HIT stores its bitmap in the glyph cache.
+    /// The slot is emptied first, so a later hit fails, rather than painting the glyph the slot held before, when the stream fails to decode, the bitmap is larger than 1024 x 1024 pixels, or it does not fit the cache's memory budget.
     pub fn decode(&mut self, data: &[u8], width: u16, height: u16) -> DecodeResult<Vec<u8>> {
         let mut src = ReadCursor::new(data);
         let stream = ClearCodecBitmapStream::decode(&mut src)?;
@@ -101,6 +113,19 @@ impl ClearCodecDecoder {
             return Ok(entry.pixels.clone());
         }
 
+        if stream.flags & FLAG_GLYPH_INDEX != 0
+            && let Some(glyph_index) = stream.glyph_index
+        {
+            self.glyph_cache.remove(glyph_index);
+            // Without FLAG_GLYPH_HIT, "the glyph data is present in the compositePayload field" (MS-RDPEGFX 2.2.4.1).
+            if stream.composite.is_none() {
+                return Err(invalid_field_err!(
+                    "compositePayload",
+                    "glyph store carries no glyph data"
+                ));
+            }
+        }
+
         // Cap allocation to prevent OOM from adversarial dimensions.
         // MS-RDPEGFX caps surfaces at 32767x32767; the spec does not
         // mandate a separate tile cap. We cap each tile dimension at
@@ -128,20 +153,19 @@ impl ClearCodecDecoder {
             self.decode_composite(composite, &mut output, width, height)?;
         }
 
-        // Store in glyph cache if applicable (area <= 1024 pixels)
-        if stream.flags & FLAG_GLYPH_INDEX != 0 {
-            if let Some(glyph_index) = stream.glyph_index {
-                if pixel_count <= 1024 {
-                    self.glyph_cache.store(
-                        glyph_index,
-                        GlyphEntry {
-                            width,
-                            height,
-                            pixels: output.clone(),
-                        },
-                    );
-                }
-            }
+        if stream.flags & FLAG_GLYPH_INDEX != 0
+            && let Some(glyph_index) = stream.glyph_index
+            && pixel_count <= MAX_GLYPH_PIXELS
+        {
+            // Over the budget, the store is refused and the slot stays empty.
+            self.glyph_cache.store(
+                glyph_index,
+                GlyphEntry {
+                    width,
+                    height,
+                    pixels: output.clone(),
+                },
+            );
         }
 
         Ok(output)

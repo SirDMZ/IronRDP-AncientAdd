@@ -22,7 +22,7 @@ pub use self::subcodec::{Subcodec, SubcodecId, decode_subcodec_layer};
 
 // --- Flag constants ---
 
-/// `glyphIndex` field is present (bitmap area <= 1024 pixels).
+/// `glyphIndex` field is present, and a bitmap without [`FLAG_GLYPH_HIT`] is stored in the glyph cache.
 pub const FLAG_GLYPH_INDEX: u8 = 0x01;
 /// Use cached glyph at `glyphIndex`; no composite payload follows.
 pub const FLAG_GLYPH_HIT: u8 = 0x02;
