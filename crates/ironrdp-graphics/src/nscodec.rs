@@ -27,10 +27,15 @@ const RLE_END_DATA_SIZE: usize = 4;
 /// The stream uses AYCoCg planes, optionally with 4:2:0 chroma subsampling. Pixels are opaque
 /// when the stream carries no alpha plane.
 ///
+/// A plane whose byte count is zero is filled with 0xFF, as FreeRDP does.
+/// Windows sends empty chroma planes for greyscale content, although [\[MS-RDPNSC\] 2.2.2] "NSCodec Compressed Bitmap Stream (NSCODEC_BITMAP_STREAM)" requires the luma and chroma byte counts to be greater than zero.
+///
 /// # Errors
 ///
 /// Returns an error when the header is invalid, the plane lengths disagree with the stream
 /// length, or a plane does not decode to the size the dimensions require.
+///
+/// [\[MS-RDPNSC\] 2.2.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpnsc/412416a7-6721-440d-ac4b-1d1311c85cb5
 pub fn decode(data: &[u8], width: u16, height: u16) -> DecodeResult<Vec<u8>> {
     #![allow(clippy::similar_names, reason = "Co and Cg are protocol-defined plane names")]
 
@@ -59,13 +64,6 @@ pub fn decode(data: &[u8], width: u16, height: u16) -> DecodeResult<Vec<u8>> {
     if chroma_subsampling > 1 {
         return Err(invalid_field_err!("chromaSubsamplingLevel", "must be 0 or 1"));
     }
-    if luma_len == 0 || co_len == 0 || cg_len == 0 {
-        return Err(invalid_field_err!(
-            "planeByteCount",
-            "luma and chroma planes must be present"
-        ));
-    }
-
     let w = usize::from(width);
     let h = usize::from(height);
     let pixel_count = w
@@ -140,6 +138,9 @@ pub fn decode(data: &[u8], width: u16, height: u16) -> DecodeResult<Vec<u8>> {
 }
 
 fn decode_plane(data: &[u8], expected_len: usize, field: &'static str) -> DecodeResult<Vec<u8>> {
+    if data.is_empty() {
+        return Ok(vec![0xFF; expected_len]);
+    }
     if data.len() > expected_len {
         return Err(invalid_field_err!(
             field,
