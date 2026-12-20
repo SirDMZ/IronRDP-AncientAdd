@@ -283,17 +283,9 @@ impl ClearCodecDecoder {
         if x_end > sw || y_end > sh {
             return Err(invalid_field_err!("subcodec", "region exceeds surface bounds"));
         }
-        let max_bitmap_data_len = usize::from(sub.width)
-            .checked_mul(usize::from(sub.height))
-            .and_then(|len| len.checked_mul(3))
-            .ok_or_else(|| invalid_field_err!("bitmapDataByteCount", "subcodec dimensions overflow"))?;
-        if sub.bitmap_data.len() > max_bitmap_data_len {
-            return Err(invalid_field_err!(
-                "bitmapDataByteCount",
-                "subcodec data exceeds region limit"
-            ));
-        }
-
+        // MS-RDPEGFX 2.2.4.1.1.3.1 limits bitmapDataByteCount to 3 * width * height for every subcodec.
+        // Only the uncompressed subcodec is held to its size, as in FreeRDP.
+        // The NSCodec and RLEX decoders check their own lengths, and their headers alone exceed the limit for small regions.
         match sub.codec_id {
             SubcodecId::Raw => {
                 let w = usize::from(sub.width);
@@ -302,8 +294,11 @@ impl ClearCodecDecoder {
                     .checked_mul(h)
                     .and_then(|v| v.checked_mul(3))
                     .ok_or_else(|| invalid_field_err!("bitmapData", "raw subcodec dimensions overflow"))?;
-                if sub.bitmap_data.len() < expected {
-                    return Err(invalid_field_err!("bitmapData", "raw subcodec data too short"));
+                if sub.bitmap_data.len() != expected {
+                    return Err(invalid_field_err!(
+                        "bitmapDataByteCount",
+                        "raw subcodec data does not match its region"
+                    ));
                 }
                 for row in 0..h {
                     for col in 0..w {

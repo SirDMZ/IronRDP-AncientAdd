@@ -873,3 +873,90 @@ fn full_column_in_a_taller_band_paints_the_extra_rows_black() {
     assert_eq!(bgr_at(&pixels, 2, 1, 2), [0, 0, 0]);
     assert_eq!(&pixels[28..], [0, 0, 0, 255]);
 }
+
+// ============================================================================
+// Subcodecs
+// ============================================================================
+
+/// Build a ClearCodec stream whose only layer is one subcodec region at (0, 0).
+fn make_subcodec_stream(width: u16, height: u16, subcodec_id: u8, bitmap_data: &[u8]) -> Vec<u8> {
+    let mut subcodec = Vec::new();
+    for value in [0, 0, width, height] {
+        subcodec.extend_from_slice(&value.to_le_bytes()); // xStart, yStart, width, height
+    }
+    subcodec.extend_from_slice(&u32::try_from(bitmap_data.len()).unwrap().to_le_bytes()); // bitmapDataByteCount
+    subcodec.push(subcodec_id);
+    subcodec.extend_from_slice(bitmap_data);
+
+    let mut stream = vec![0x00, 0x00]; // flags, seq
+    stream.extend_from_slice(&0u32.to_le_bytes()); // residualByteCount
+    stream.extend_from_slice(&0u32.to_le_bytes()); // bandsByteCount
+    stream.extend_from_slice(&u32::try_from(subcodec.len()).unwrap().to_le_bytes()); // subcodecByteCount
+    stream.extend_from_slice(&subcodec);
+    stream
+}
+
+/// Build an NSCodec stream at color loss level 1 without chroma subsampling or alpha.
+fn make_nscodec_stream(luma: &[u8], co: &[u8], cg: &[u8]) -> Vec<u8> {
+    let mut stream = Vec::new();
+    for plane in [luma, co, cg] {
+        stream.extend_from_slice(&u32::try_from(plane.len()).unwrap().to_le_bytes());
+    }
+    stream.extend_from_slice(&0u32.to_le_bytes()); // AlphaPlaneByteCount
+    stream.extend_from_slice(&[1, 0, 0, 0]); // ColorLossLevel, ChromaSubsamplingLevel, Reserved
+    for plane in [luma, co, cg] {
+        stream.extend_from_slice(plane);
+    }
+    stream
+}
+
+// oracle: reference FreeRDP/FreeRDP@113a36df:libfreerdp/codec/clear.c (clear_decompress_subcodecs_data holds only the uncompressed subcodec to width * height * 3 bytes), with the color from the MS-RDPEGDI §3.1.9.1.2 inverse transform (Y = 128, Co = Cg = -128)
+#[test]
+fn nscodec_subcodec_with_raw_planes_decodes() {
+    let mut dec = ClearCodecDecoder::new();
+    // Three raw 64-byte planes and the 20-byte header: 212 bytes, more than 8 * 8 * 3.
+    let plane = [0x80; 64];
+    let stream = make_subcodec_stream(8, 8, 0x01, &make_nscodec_stream(&plane, &plane, &plane));
+
+    let pixels = dec.decode(&stream, 8, 8).unwrap();
+
+    // R = 128 + 128 - 128, G = 128 - 128, B = 128 + 128 + 128 clamped.
+    assert_eq!(pixels, [255, 0, 128, 0xFF].repeat(64));
+}
+
+// oracle: reference FreeRDP/FreeRDP@113a36df:libfreerdp/codec/clear.c (clear_decompress_subcodecs_data holds only the uncompressed subcodec to width * height * 3 bytes), with empty planes filled with 0xFF (nsc.c) and the MS-RDPEGDI §3.1.9.1.2 inverse transform (Y = 255, Co = Cg = -1)
+#[test]
+fn nscodec_subcodec_smaller_than_its_header_decodes() {
+    let mut dec = ClearCodecDecoder::new();
+    // Every plane empty: the 20-byte header alone is more than 2 * 2 * 3.
+    let stream = make_subcodec_stream(2, 2, 0x01, &make_nscodec_stream(&[], &[], &[]));
+
+    let pixels = dec.decode(&stream, 2, 2).unwrap();
+
+    // R = 255 + 1 - 1, G = 255 - 1, B = 255 + 1 + 1 clamped.
+    assert_eq!(pixels, [255, 254, 255, 0xFF].repeat(4));
+}
+
+// oracle: reference FreeRDP/FreeRDP@113a36df:libfreerdp/codec/clear.c (clear_decompress_subcodecs_data holds only the uncompressed subcodec to width * height * 3 bytes), with the stream from MS-RDPEGFX §2.2.4.1.1.3.1.1 (a one-color palette and one segment that paints that color once)
+#[test]
+fn rlex_subcodec_for_one_pixel_decodes() {
+    let mut dec = ClearCodecDecoder::new();
+    // paletteCount, one BGR palette entry, one segment with stop index 0 and run length factor 0: 6 bytes, more than 1 * 1 * 3.
+    let rlex = [1, 10, 20, 30, 0x00, 0];
+    let stream = make_subcodec_stream(1, 1, 0x02, &rlex);
+
+    let pixels = dec.decode(&stream, 1, 1).unwrap();
+
+    assert_eq!(pixels, [10, 20, 30, 0xFF]);
+}
+
+// oracle: reference FreeRDP/FreeRDP@113a36df:libfreerdp/codec/clear.c (clear_decompress_subcodecs_data fails when an uncompressed subcodec's bitmapDataByteCount is not width * height * 3)
+#[rstest]
+#[case::one_byte_short(&[10, 20])]
+#[case::one_byte_long(&[10, 20, 30, 40])]
+fn raw_subcodec_must_be_exactly_its_region(#[case] bitmap_data: &[u8]) {
+    let mut dec = ClearCodecDecoder::new();
+    let stream = make_subcodec_stream(1, 1, 0x00, bitmap_data);
+
+    assert!(dec.decode(&stream, 1, 1).is_err());
+}
